@@ -131,7 +131,23 @@ public class PayHype implements ClientModInitializer {
         queue.add(a);
     }
 
+    /** From $100M, every block shows the sender's head while the show runs. */
+    private static void heads(MinecraftClient mc) {
+        Alert a = current;
+        boolean wanted = a != null && a.amount >= 1e8 && mc.world != null
+            && System.currentTimeMillis() - a.start >= SLAM
+            && System.currentTimeMillis() - a.start < a.length() - 100;
+        if (wanted && !Heads.active()) {
+            SkinTextures skin = a.profile != null ? mc.getSkinProvider().getSkinTextures(a.profile)
+                : DefaultSkinHelper.getSkinTextures(new GameProfile(new java.util.UUID(0, 0), a.name));
+            Heads.apply(skin.texture());
+        } else if (!wanted) {
+            Heads.restore();
+        }
+    }
+
     private void tick(MinecraftClient client) {
+        heads(client);
         long now = System.currentTimeMillis();
         if (current != null && now - current.start > current.length()) current = null;
         if (current == null) {
@@ -280,10 +296,18 @@ public class PayHype implements ClientModInitializer {
         float cx = w / 2, cy = MathHelper.lerp(up, 150f, 82f);
         float appear = pop(t * 3);
 
+        float cover = MathHelper.clamp((INTRO + 100 - ms) / 500f, 0, 1) * Math.min(1, t * 6);
+        if (cover > 0) {
+            ctx.fill(0, 0, (int) w + 1, 361, argb(0x12081F, cover));
+            img(ctx, "rays", cx, 180, w * 1.8f, w * 1.8f, t * 20, argb(accent, 0.6f * cover));
+            img(ctx, "glow", cx, cy, 520, 520, 0, argb(accent, cover));
+        }
+
         img(ctx, "rays", cx, cy, 330, 330, t * 25, argb(accent, 0.55f * fade));
         img(ctx, "glow", cx, cy, 240, 240, 0, argb(accent, 0.8f * fade));
 
-        float head = 76 * appear;
+        float head = MathHelper.lerp(up, 170f, 76f) * appear;   // huge at first
+        float half = MathHelper.lerp(up, 85f, 38f);
         SkinTextures skin = a.profile != null ? mc.getSkinProvider().getSkinTextures(a.profile)
             : DefaultSkinHelper.getSkinTextures(new GameProfile(new java.util.UUID(0, 0), a.name));
         if (head >= 2 && ms < a.length() - 100) {
@@ -296,11 +320,11 @@ public class PayHype implements ClientModInitializer {
             m.pop();
         }
 
-        word(ctx, a.name, cx, cy + 58, 25 * appear, white, w * 0.8f);
+        word(ctx, a.name, cx, cy + half + 20, MathHelper.lerp(up, 34f, 25f) * appear, white, w * 0.8f);
         float count = MathHelper.clamp((ms - 600) / (float) (SLAM - 600), 0, 1);
         double shown = a.amount * (1 - Math.pow(1 - count, 3));
         float bump = ms > SLAM ? 1 + Math.max(0, 0.35f - (ms - SLAM) / 1000f) : 1;
-        word(ctx, "$" + String.format(java.util.Locale.US, "%,.0f", shown), cx, cy + 92,
+        word(ctx, "$" + String.format(java.util.Locale.US, "%,.0f", shown), cx, cy + half + 54,
              (38 + Math.min(20, 2 * a.tier)) * bump * appear, argb(0xFFD633, fade), w * 0.9f);
 
         if (ms >= SLAM) {
@@ -309,7 +333,7 @@ public class PayHype implements ClientModInitializer {
                 "ULTRA PAY!", "INSANE PAY!", "CRAZY PAY!", "EPIC PAY!", "LEGENDARY!", "MYTHIC PAY!",
                 "IMMORTAL PAY!", "DIVINE PAY!", "GODLY PAY!", "TITAN PAY!", "KING PAY!", "GALACTIC PAY!",
                 "UNIVERSE PAY!"}[a.tier];
-            word(ctx, title, cx, cy - 62, (30 + Math.min(20, 2 * a.tier)) * (1 + 2 * Math.max(0, 1 - k)),
+            word(ctx, title, cx, cy - half - 24, (30 + Math.min(20, 2 * a.tier)) * (1 + 2 * Math.max(0, 1 - k)),
                  argb(accent, fade * Math.min(1, k * 2)), w * 0.9f);
             float ring = (ms - SLAM) / 700f;
             if (ring < 1) img(ctx, "ring", cx, cy, 80 + 600 * ring, 80 + 600 * ring, 0, argb(accent, 1 - ring));
@@ -355,8 +379,10 @@ public class PayHype implements ClientModInitializer {
     /** One thing at a time. */
     private static void scene(DrawContext ctx, Alert a, int scene, float s, float t, float w, int white) {
         float cx = w / 2;
-        float out = MathHelper.clamp((1 - s) * 8, 0, 1);      // everything leaves cleanly
+        float out = MathHelper.clamp(Math.min(s, 1 - s) * 7, 0, 1);
+        out = out * out * (3 - 2 * out);                        // soft fade in and out
         int solid = argb(0xFFFFFF, out);
+        white = solid;
         Random r = new Random(a.start + scene);
         switch (a.id(scene)) {
             case 0 -> { // golden coin rain

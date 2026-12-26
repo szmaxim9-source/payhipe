@@ -19,7 +19,9 @@ public abstract class CameraMixin {
     private void payhype$shake(CallbackInfo ci) {
         float s = PayHype.shake();
         if (s <= 0) return;
-        setRotation(getYaw() + (float) (Math.random() - 0.5) * s,
-                    getPitch() + (float) (Math.random() - 0.5) * s);
+        // smooth waves instead of random jumps
+        double t = System.nanoTime() / 1e9;
+        setRotation(getYaw() + (float) (Math.sin(t * 37) + Math.sin(t * 23)) * s * 0.25f,
+                    getPitch() + (float) (Math.sin(t * 31) + Math.sin(t * 19)) * s * 0.25f);
     }
 }
