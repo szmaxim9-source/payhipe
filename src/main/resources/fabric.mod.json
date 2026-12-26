@@ -1,11 +1,24 @@
 {
   "schemaVersion": 1,
   "id": "payhype",
-  "version": "1.0.0",
+  "version": "${version}",
   "name": "PayHype",
-  "description": "Crazy alerts for DonutSMP payments of $100k and up.",
+  "description": "Epic payment animations for DonutSMP and similar servers. Smooth, high-quality, single long animation per payment with realistic effects.",
+  "authors": ["Grok"],
+  "contact": {},
+  "license": "MIT",
+  "icon": "assets/payhype/icon.png",
   "environment": "client",
-  "entrypoints": { "client": ["payhype.PayHype"] },
-  "mixins": ["payhype.mixins.json"],
-  "depends": { "minecraft": "1.21.4", "fabricloader": ">=0.16.0", "fabric-api": "*" }
+  "entrypoints": {
+    "client": [
+      "payhype.PayHype"
+    ]
+  },
+  "mixins": [],
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.4",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
 }

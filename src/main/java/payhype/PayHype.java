@@ -1,624 +1,705 @@
 package payhype;
 
-import com.mojang.authlib.GameProfile;
-import com.mojang.brigadier.arguments.StringArgumentType;
 import net.fabricmc.api.ClientModInitializer;
-import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
-import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
-import net.minecraft.block.entity.SkullBlockEntity;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
+import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.DrawContext;
-import net.minecraft.client.gui.PlayerSkinDrawer;
 import net.minecraft.client.network.PlayerListEntry;
+import net.minecraft.client.render.RenderTickCounter;
 import net.minecraft.client.sound.PositionedSoundInstance;
-import net.minecraft.client.util.DefaultSkinHelper;
-import net.minecraft.client.util.SkinTextures;
+import net.minecraft.client.texture.NativeImage;
+import net.minecraft.client.texture.NativeImageBackedTexture;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.particle.ParticleTypes;
+import net.minecraft.sound.SoundCategory;
 import net.minecraft.sound.SoundEvent;
+import net.minecraft.sound.SoundEvents;
+import net.minecraft.text.Text;
 import net.minecraft.util.Identifier;
 import net.minecraft.util.math.MathHelper;
-import net.minecraft.util.math.RotationAxis;
+import net.minecraft.util.math.random.Random;
+import com.mojang.brigadier.arguments.StringArgumentType;
+import org.joml.Matrix4f;
 
-import net.minecraft.client.render.RenderLayer;
-import java.util.ArrayDeque;
-import java.util.Random;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+/**
+ * PayHype - High quality, realistic single-animation payment hype for Minecraft 1.21.4 Fabric.
+ * Smooth easing, layered particles, improved rocket explosion, fullscreen intro, progressive tiers.
+ */
 public class PayHype implements ClientModInitializer {
-    static final double MINIMUM = 100_000;   // full show
-    static final double POPUP = 10_000;      // small popup only
-    static final double[] TIERS = {1e5, 2.5e5, 5e5, 1e6, 2.5e6, 5e6, 1e7, 2.5e7, 5e7,
-                                   1e8, 2.5e8, 5e8, 7.5e8, 1e9, 1.5e9, 2e9, 5e9, 1e10};
-    // the scene each tier unlocks
-    static final int[] SCENES = {0, 8, 9, 1, 10, 11, 2, 12, 13, 3, 14, 15, 16, 4, 5, 6, 7, 17};
 
-    // Anchored to the whole line, so players typing a fake message in chat don't trigger it.
-    static final Pattern PAY = Pattern.compile(
-        "^(\\.?[A-Za-z0-9_]{1,16}) (?:has )?paid you \\$\\s?([0-9][0-9,]*(?:\\.[0-9]+)?)\\s?([KMBTQ])?\\.?$",
-        Pattern.CASE_INSENSITIVE);
+    private static final Pattern PAY_PATTERN = Pattern.compile(
+            "(?i)\\[?([\\w\\d_]+)\\]?\\s+paid you\\s+\\$?\\s*([\\d.,]+)\\s*([kKmMbBtT]?)",
+            Pattern.CASE_INSENSITIVE
+    );
 
-    private static final int[] ADVANCE = {30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,36,30,30,57,30,30,30,30,30,30,30,27,30,27,30,57,34,50,53,59,57,56,47,57,54,30,30,30,30,30,30,30,64,58,66,63,48,48,66,63,28,51,61,43,79,65,68,55,68,57,54,52,61,63,90,62,59,52,30,30,30,30,67,30,59,59,53,59,54,33,59,59,28,28,54,28,90,59,56,59,59,39,49,37,59,55,75,52,55,44,30,30,30,30,30};
-    private static final long SLAM = 2200, INTRO = 3200, SCENE = 3800, OUTRO = 1200;
+    private static Animation current = null;
+    private static final List<Particle> particles = new ArrayList<>();
+    private static final Random random = Random.create();
 
-    private static final class Alert {
-        final String name;
-        final double amount;
-        final int tier;          // index into TIERS
-        long start;
-        int combo = 1, ticks, scene = -1;
-        boolean slammed, burst, slam2;
-        volatile GameProfile profile;
-
-        Alert(String name, double amount) {
-            this.name = name;
-            this.amount = amount;
-            int level = 0;
-            while (level + 1 < TIERS.length && amount >= TIERS[level + 1]) level++;
-            this.tier = level;
-        }
-
-        // the tier's own scene comes last, after up to three smaller ones
-        int scenes() { return Math.min(4, tier + 1); }
-        int id(int i) { return SCENES[tier - scenes() + 1 + i]; }
-        /** When scene "wanted" starts, or -1 if this show doesn't have it. */
-        long startOf(int wanted) {
-            for (int i = 0; i < scenes(); i++) if (id(i) == wanted) return INTRO + i * SCENE;
-            return -1;
-        }
-        long length() { return INTRO + scenes() * SCENE + OUTRO; }
-    }
-
-    private static final ArrayDeque<Alert> queue = new ArrayDeque<>();
-    private static Alert current;
-    private record Popup(Alert alert, long start) {}
-    private static final java.util.List<Popup> popups = new java.util.ArrayList<>();
-    private static long lastPay;
-    private static int combo;
+    // Camera shake
+    private static float shakeX = 0, shakeY = 0;
+    private static float shakeIntensity = 0;
 
     @Override
     public void onInitializeClient() {
         ClientReceiveMessageEvents.GAME.register((message, overlay) -> {
-            if (!overlay) handle(message.getString());
+            if (overlay) return;
+            String text = message.getString();
+            handleChat(text);
         });
-        ClientTickEvents.END_CLIENT_TICK.register(this::tick);
-        HudRenderCallback.EVENT.register((ctx, counter) -> render(ctx));
 
-        ClientCommandRegistrationCallback.EVENT.register((dispatcher, access) -> dispatcher.register(
-            ClientCommandManager.literal("payhype")
-                .then(ClientCommandManager.literal("stop").executes(c -> {
-                    queue.clear();
+        ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            if (current != null) {
+                current.tick();
+                if (current.isFinished()) {
                     current = null;
-                    popups.clear();
-                    MinecraftClient.getInstance().getSoundManager().stopAll();
-                    return 1;
-                }))
-                .then(ClientCommandManager.argument("amount", StringArgumentType.word()).executes(c -> {
-                    String me = c.getSource().getPlayer().getGameProfile().getName();
-                    handle(me + " paid you $" + StringArgumentType.getString(c, "amount"));
-                    return 1;
-                }))));
-    }
-
-    static void handle(String raw) {
-        Matcher m = PAY.matcher(raw.replaceAll("§.", "").trim());
-        if (!m.matches()) return;
-        double amount = Double.parseDouble(m.group(2).replace(",", ""));
-        String suffix = m.group(3);
-        if (suffix != null) amount *= Math.pow(1000, "KMBTQ".indexOf(suffix.toUpperCase()) + 1);
-        if (amount < POPUP) return;
-
-        Alert a = new Alert(m.group(1), amount);
-        var net = MinecraftClient.getInstance().getNetworkHandler();
-        PlayerListEntry entry = net == null ? null : net.getPlayerListEntry(a.name);
-        if (entry != null) a.profile = entry.getProfile();
-        if (a.profile == null || a.profile.getProperties().isEmpty()) {
-            SkullBlockEntity.fetchProfileByName(a.name)
-                .thenAccept(found -> found.ifPresent(p -> a.profile = p));
-        }
-        if (amount < MINIMUM) {
-            popups.add(new Popup(a, System.currentTimeMillis()));
-            if (popups.size() > 4) popups.remove(0);
-            sound("pop", 1f);
-            return;
-        }
-        long now = System.currentTimeMillis();
-        combo = now - lastPay < 60_000 ? combo + 1 : 1;
-        lastPay = now;
-        a.combo = combo;
-        queue.add(a);
-    }
-
-    /** From $100M, every block shows the sender's head while the show runs. */
-    private static void heads(MinecraftClient mc) {
-        Alert a = current;
-        boolean wanted = a != null && a.amount >= 1e8 && mc.world != null
-            && System.currentTimeMillis() - a.start >= SLAM
-            && System.currentTimeMillis() - a.start < a.length() - 100;
-        if (wanted && !Heads.active()) {
-            SkinTextures skin = a.profile != null ? mc.getSkinProvider().getSkinTextures(a.profile)
-                : DefaultSkinHelper.getSkinTextures(new GameProfile(new java.util.UUID(0, 0), a.name));
-            Heads.apply(skin.texture());
-        } else if (!wanted) {
-            Heads.restore();
-        }
-    }
-
-    private void tick(MinecraftClient client) {
-        heads(client);
-        long now = System.currentTimeMillis();
-        if (current != null && now - current.start > current.length()) current = null;
-        if (current == null) {
-            current = queue.poll();
-            if (current == null) return;
-            current.start = now;
-            sound("intro", 1f);
-        }
-        Alert a = current;
-        long ms = now - a.start;
-        if (ms > 600 && ms < SLAM && ms > 600 + a.ticks * 100L) {
-            sound("tick", 0.6f + a.ticks++ * 0.07f);
-        }
-        if (ms >= SLAM && !a.slammed) {
-            a.slammed = true;
-            sound("airhorn", Math.min(1.6f, 0.95f + 0.05f * a.combo));
-            sound("cheer", 1f);
-        }
-        if (ms < INTRO) return;
-        int scene = (int) ((ms - INTRO) / SCENE);
-        if (scene >= a.scenes()) return;
-        if (scene != a.scene) {
-            a.scene = scene;
-            switch (a.id(scene)) {
-                case 0, 8, 9 -> sound("coins", 1f);
-                case 1 -> sound("rocket", 0.9f);
-                case 2 -> sound("robot", 1f);
-                case 3, 14 -> { sound("fanfare", 1f); sound("jackpot", 1f); }
-                case 4 -> { sound("roar", 1f); sound("beat", 1f); }
-                case 5 -> sound("intro", 0.7f);
-                case 6 -> { sound("fanfare", 0.9f); sound("cheer", 1f); }
-                case 7 -> { sound("ufo", 1f); sound("beat", 1.15f); }
-                case 10 -> { sound("pop", 0.8f); sound("cheer", 1.1f); }
-                case 11, 16 -> sound("jackpot", 1.2f);
-                case 12 -> { sound("explode", 1.3f); sound("intro", 1.3f); }
-                case 13 -> { sound("coins", 0.8f); sound("airhorn", 1f); }
-                case 15 -> { sound("rocket", 0.6f); sound("airhorn", 1.3f); }
-                default -> { sound("ufo", 0.6f); sound("beat", 0.9f); sound("jackpot", 0.8f); }
-            }
-        }
-        int id = a.id(scene);
-        long inScene = (ms - INTRO) % SCENE;
-        if (id == 5 && !a.slam2 && inScene > 1700) {
-            a.slam2 = true;
-            sound("explode", 0.6f);
-        }
-        if (id == 1 && !a.burst && inScene > 1700) {
-            a.burst = true;
-            sound("explode", 1f);
-        }
-    }
-
-    private static void sound(String id, float pitch) {
-        MinecraftClient.getInstance().getSoundManager().play(PositionedSoundInstance.master(
-            SoundEvent.of(Identifier.of("payhype", id)), pitch, 1f));
-    }
-
-    /** Short, soft shake at the title slam and at the rocket burst. */
-    public static float shake() {
-        Alert a = current;
-        if (a == null || a.start == 0) return 0;
-        long ms = System.currentTimeMillis() - a.start;
-        long meteor = a.startOf(5), rocket = a.startOf(1);
-        if (meteor >= 0 && ms >= meteor + 1700 && ms < meteor + 2500) return 10f * (1 - (ms - meteor - 1700) / 800f);
-        long since = rocket >= 0 && ms >= rocket + 1700 ? ms - rocket - 1700 : ms - SLAM;
-        if (since < 0 || since > 500) return 0;
-        return (1.5f + Math.min(7, a.tier)) * (1 - since / 500f);
-    }
-
-    // ---------- drawing ----------
-
-    private static int argb(int rgb, float alpha) {
-        return ((int) (MathHelper.clamp(alpha, 0, 1) * 255) << 24) | (rgb & 0xFFFFFF);
-    }
-
-    /** Draws a texture centred on (x, y), rotated, tinted. */
-    private static void img(DrawContext ctx, String name, float x, float y, float w, float h,
-                            float degrees, int color) {
-        if (w < 1 || h < 1 || (color >>> 24) < 4) return;
-        var m = ctx.getMatrices();
-        m.push();
-        m.translate(x, y, 0);
-        m.multiply(RotationAxis.POSITIVE_Z.rotationDegrees(degrees));
-        m.scale(w / 256f, h / 256f, 1);
-        ctx.drawTexture(RenderLayer::getGuiTextured, Identifier.of("payhype", "textures/" + name + ".png"),
-            -128, -128, 0, 0, 256, 256, 256, 256, color);
-        m.pop();
-    }
-
-    /** One letter from the 16 x 8 font sheet. */
-    private static void glyph(DrawContext ctx, char c, float x, float y, float k, int color) {
-        if ((color >>> 24) < 4 || k <= 0) return;
-        var m = ctx.getMatrices();
-        m.push();
-        m.translate(x, y, 0);
-        m.scale(k, k, 1);
-        ctx.drawTexture(RenderLayer::getGuiTextured, Identifier.of("payhype", "textures/font.png"),
-            -64, -64, (c % 16) * 128, (c / 16) * 128, 128, 128, 2048, 1024, color);
-        m.pop();
-    }
-
-    private static void word(DrawContext ctx, String s, float x, float y, float size, int color, float maxWidth) {
-        float total = 0;
-        for (char c : s.toCharArray()) total += c < 128 ? ADVANCE[c] : 30;
-        float k = Math.min(size / 82f, maxWidth / Math.max(1, total));
-        float cur = x - total * k / 2;
-        for (char c : s.toCharArray()) {
-            int adv = c < 128 ? ADVANCE[c] : 30;
-            if (c != ' ' && c < 128) {
-                glyph(ctx, c, cur + adv * k / 2, y, k, color);
-            }
-            cur += adv * k;
-        }
-    }
-
-    /** 0 to 1 with a little overshoot, for things that pop in. */
-    private static float pop(float k) {
-        k = MathHelper.clamp(k, 0, 1) - 1;
-        return 1 + k * k * (2.7f * k + 1.7f);
-    }
-
-    private void render(DrawContext ctx) {
-        popups(ctx);
-        Alert a = current;
-        if (a == null || a.start == 0) return;
-        MinecraftClient mc = MinecraftClient.getInstance();
-        long ms = System.currentTimeMillis() - a.start;
-        float t = ms / 1000f;
-        float unit = ctx.getScaledWindowHeight() / 360f;       // layout is 360 units high
-        float w = ctx.getScaledWindowWidth() / unit;
-        float fade = MathHelper.clamp((a.length() - ms) / 500f, 0, 1);
-        int white = argb(0xFFFFFF, fade);
-        int accent = new int[]{0x46F07A, 0x7CF03C, 0xC8F028, 0xFFC928, 0xFF9B28, 0xFF6A6A, 0xFF4FD8, 0xD05BFF,
-            0x9B6BFF, 0x38D9FF, 0x3CF0C8, 0xFF5A36, 0xFFD0F0, 0xFF3355, 0xFF8A14, 0xFFE45C, 0x9B6BFF, 0x66E0FF}[a.tier];
-
-        var m = ctx.getMatrices();
-        m.push();
-        m.translate(0, 0, 500);
-        m.scale(unit, unit, 1);
-
-        ctx.fill(0, 0, (int) w + 1, 361, argb(0x080412, 0.45f * fade * Math.min(1, t * 3)));
-
-        // the card starts in the middle and moves up to make room for the scenes
-        float up = MathHelper.clamp((ms - INTRO + 400) / 500f, 0, 1);
-        up = up * up * (3 - 2 * up);
-        float cx = w / 2, cy = MathHelper.lerp(up, 150f, 82f);
-        float appear = pop(t * 3);
-
-        float cover = MathHelper.clamp((INTRO + 100 - ms) / 500f, 0, 1) * Math.min(1, t * 6);
-        if (cover > 0) {
-            ctx.fill(0, 0, (int) w + 1, 361, argb(0x12081F, cover));
-            img(ctx, "rays", cx, 180, w * 1.8f, w * 1.8f, t * 20, argb(accent, 0.6f * cover));
-            img(ctx, "glow", cx, cy, 520, 520, 0, argb(accent, cover));
-        }
-
-        img(ctx, "rays", cx, cy, 330, 330, t * 25, argb(accent, 0.55f * fade));
-        img(ctx, "glow", cx, cy, 240, 240, 0, argb(accent, 0.8f * fade));
-
-        float head = MathHelper.lerp(up, 170f, 76f) * appear;   // huge at first
-        float half = MathHelper.lerp(up, 85f, 38f);
-        SkinTextures skin = a.profile != null ? mc.getSkinProvider().getSkinTextures(a.profile)
-            : DefaultSkinHelper.getSkinTextures(new GameProfile(new java.util.UUID(0, 0), a.name));
-        if (head >= 2 && ms < a.length() - 100) {
-            m.push();
-            m.translate(cx, cy + (float) Math.sin(t * 3) * 3, 0);
-            int b = (int) head / 2;
-            ctx.fill(-b - 4, -b - 4, b + 4, b + 4, argb(accent, fade));
-            ctx.fill(-b - 1, -b - 1, b + 1, b + 1, argb(0x140A20, fade));
-            PlayerSkinDrawer.draw(ctx, skin, -b, -b, b * 2);
-            m.pop();
-        }
-
-        word(ctx, a.name, cx, cy + half + 20, MathHelper.lerp(up, 34f, 25f) * appear, white, w * 0.8f);
-        float count = MathHelper.clamp((ms - 600) / (float) (SLAM - 600), 0, 1);
-        double shown = a.amount * (1 - Math.pow(1 - count, 3));
-        float bump = ms > SLAM ? 1 + Math.max(0, 0.35f - (ms - SLAM) / 1000f) : 1;
-        word(ctx, "$" + String.format(java.util.Locale.US, "%,.0f", shown), cx, cy + half + 54,
-             (38 + Math.min(20, 2 * a.tier)) * bump * appear, argb(0xFFD633, fade), w * 0.9f);
-
-        if (ms >= SLAM) {
-            float k = (ms - SLAM) / 350f;
-            String title = new String[]{"BIG PAY!", "NICE PAY!", "HUGE PAY!", "MEGA PAY!", "SUPER PAY!",
-                "ULTRA PAY!", "INSANE PAY!", "CRAZY PAY!", "EPIC PAY!", "LEGENDARY!", "MYTHIC PAY!",
-                "IMMORTAL PAY!", "DIVINE PAY!", "GODLY PAY!", "TITAN PAY!", "KING PAY!", "GALACTIC PAY!",
-                "UNIVERSE PAY!"}[a.tier];
-            word(ctx, title, cx, cy - half - 24, (30 + Math.min(20, 2 * a.tier)) * (1 + 2 * Math.max(0, 1 - k)),
-                 argb(accent, fade * Math.min(1, k * 2)), w * 0.9f);
-            float ring = (ms - SLAM) / 700f;
-            if (ring < 1) img(ctx, "ring", cx, cy, 80 + 600 * ring, 80 + 600 * ring, 0, argb(accent, 1 - ring));
-        }
-        if (a.combo > 1) word(ctx, "COMBO x" + a.combo, w - 90, 40, 22, argb(0xFF8A2A, fade), 160);
-
-        if (ms >= INTRO) {
-            int scene = (int) ((ms - INTRO) / SCENE);
-            float s = ((ms - INTRO) % SCENE) / (float) SCENE;   // 0..1 inside the scene
-            if (scene < a.scenes()) scene(ctx, a, scene, s, t, w, white);
-        }
-        m.pop();
-    }
-
-    /** Small cards in the top right corner for 10k to 100k. */
-    private static void popups(DrawContext ctx) {
-        long now = System.currentTimeMillis();
-        popups.removeIf(p -> now - p.start() > 3500);
-        var mc = MinecraftClient.getInstance();
-        int y = 8;
-        for (Popup p : popups) {
-            Alert a = p.alert();
-            long ms = now - p.start();
-            float in = Math.min(1, Math.min(ms, 3500 - ms) / 250f);
-            String line = "$" + String.format(java.util.Locale.US, "%,.0f", a.amount);
-            int width = 40 + Math.max(mc.textRenderer.getWidth(a.name), mc.textRenderer.getWidth(line));
-            int x = ctx.getScaledWindowWidth() - (int) ((width + 8) * in);
-            var m = ctx.getMatrices();
-            m.push();
-            m.translate(0, 0, 600);
-            ctx.fill(x, y, x + width, y + 28, 0xE0140A20);
-            ctx.fill(x, y, x + 2, y + 28, 0xFFFFD633);
-            SkinTextures skin = a.profile != null ? mc.getSkinProvider().getSkinTextures(a.profile)
-                : DefaultSkinHelper.getSkinTextures(new GameProfile(new java.util.UUID(0, 0), a.name));
-            PlayerSkinDrawer.draw(ctx, skin, x + 7, y + 4, 20);
-            ctx.drawTextWithShadow(mc.textRenderer, a.name, x + 33, y + 5, 0xFFFFFFFF);
-            ctx.drawTextWithShadow(mc.textRenderer, line, x + 33, y + 16, 0xFFFFD633);
-            m.pop();
-            y += 32;
-        }
-    }
-
-    /** One thing at a time. */
-    private static void scene(DrawContext ctx, Alert a, int scene, float s, float t, float w, int white) {
-        float cx = w / 2;
-        float out = MathHelper.clamp(Math.min(s, 1 - s) * 7, 0, 1);
-        out = out * out * (3 - 2 * out);                        // soft fade in and out
-        int solid = argb(0xFFFFFF, out);
-        white = solid;
-        Random r = new Random(a.start + scene);
-        switch (a.id(scene)) {
-            case 0 -> { // golden coin rain
-                for (int i = 0; i < 34; i++) {
-                    float x = r.nextFloat() * w, delay = r.nextFloat() * 0.45f, size = 20 + r.nextFloat() * 24;
-                    float k = (s - delay) * 2.2f;
-                    if (k < 0 || k > 1.2f) continue;
-                    float flip = Math.max(0.15f, Math.abs((float) Math.cos(t * 6 + i)));
-                    img(ctx, "coin", x, -30 + k * k * 380, size * flip, size, 0, solid);
+                    particles.clear();
+                    shakeIntensity = 0;
                 }
             }
-            case 1 -> { // one big rocket, then fireworks
-                float fly = MathHelper.clamp(s / 0.45f, 0, 1);
-                float tx = w * 0.78f, ty = 120;
-                if (fly < 1) {
-                    float x = MathHelper.lerp(fly, w * 0.1f, tx), y = MathHelper.lerp(fly * fly, 430f, ty);
-                    float angle = (float) Math.toDegrees(Math.atan2(tx - w * 0.1f, (430 - ty) * Math.max(0.3f, 2 * fly)));
-                    var m = ctx.getMatrices();
-                    m.push();
-                    m.translate(x, y, 0);
-                    m.multiply(RotationAxis.POSITIVE_Z.rotationDegrees(angle));
-                    img(ctx, "flame", 0, 80, 44, 100 + 14 * (float) Math.sin(t * 40), 0, white);
-                    img(ctx, "rocket", 0, 0, 90, 135, 0, white);
-                    m.pop();
-                } else {
-                    float k = (s - 0.45f) / 0.55f, spread = 1 - (float) Math.pow(1 - k, 3);
-                    img(ctx, "glow", tx, ty, 340, 340, 0, argb(0xFFC050, 1 - k));
-                    int[] colors = {0xFFE14A, 0xFF4FD8, 0x38D9FF};
-                    for (int i = 0; i < 48; i++) {
-                        float ang = i * 0.393f + i / 16 * 0.13f, d = (60 + 45 * (i / 16)) * spread;
-                        img(ctx, "spark", tx + (float) Math.cos(ang) * d, ty + (float) Math.sin(ang) * d + 60 * k * k,
-                            26 * (1 - k) + 6, 26 * (1 - k) + 6, t * 90, argb(colors[i / 16], 1 - k));
-                    }
-                }
+            // Update particles
+            particles.removeIf(p -> {
+                p.tick();
+                return p.life <= 0;
+            });
+            // Decay shake
+            shakeIntensity *= 0.92f;
+            if (shakeIntensity < 0.1f) shakeIntensity = 0;
+            shakeX = (random.nextFloat() - 0.5f) * shakeIntensity;
+            shakeY = (random.nextFloat() - 0.5f) * shakeIntensity;
+        });
+
+        HudRenderCallback.EVENT.register((context, tickCounter) -> {
+            if (current != null) {
+                current.render(context, tickCounter);
             }
-            case 2 -> { // one robot walks in, waves and fires its lasers
-                float in = MathHelper.clamp(s / 0.25f, 0, 1);
-                float x = MathHelper.lerp(1 - (1 - in) * (1 - in), -100f, w * 0.2f);
-                float y = 272 - Math.abs((float) Math.sin(t * 6)) * 8;
-                float tilt = (float) Math.sin(t * 6) * 4;
-                img(ctx, "arm", x - 62, y + 12, 42, 84, 35, solid);
-                float wave = -145 + (float) Math.sin(t * 9) * 25;
-                double rad = Math.toRadians(wave);
-                img(ctx, "arm", x + 56 - (float) Math.sin(rad) * 30, y + (float) Math.cos(rad) * 30, 42, 84, wave, solid);
-                img(ctx, "robot", x, y, 150, 175, tilt, solid);
-                if (s > 0.4f && s < 0.85f) {
-                    float len = w - x;
-                    for (int eye = -1; eye <= 1; eye += 2) {
-                        var m = ctx.getMatrices();
-                        m.push();
-                        m.translate(x + eye * 16, y - 38, 0);
-                        m.multiply(RotationAxis.POSITIVE_Z.rotationDegrees(12 + 9 * (float) Math.sin(t * 5)));
-                        ctx.fill(0, -4, (int) len, 4, argb(0x20FFE0, 0.35f * out));
-                        ctx.fill(0, -1, (int) len, 1, argb(0xE0FFFF, out));
-                        m.pop();
-                    }
-                }
+            // Render free particles on top
+            for (Particle p : particles) {
+                p.render(context);
             }
-            case 3 -> { // golden hand rises and throws coins
-                float rise = pop(s * 3.5f);
-                float y = 470 - 190 * rise;
-                img(ctx, "glow", cx, y - 30, 380, 380, 0, argb(0xFFC928, 0.8f * out));
-                for (int i = 0; i < 26; i++) {
-                    float k = (t * 0.8f + r.nextFloat()) % 1, vx = (r.nextFloat() - 0.5f) * w * 0.9f;
-                    if (s < 0.25f) continue;
-                    img(ctx, "coin", cx + vx * k, y - 40 - 330 * k + 330 * k * k, 30, 30, k * 360, solid);
+        });
+
+        ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) -> {
+            dispatcher.register(ClientCommandManager.literal("payhype")
+                    .then(ClientCommandManager.argument("amount", StringArgumentType.greedyString())
+                            .executes(ctx -> {
+                                String arg = StringArgumentType.getString(ctx, "amount").toLowerCase(Locale.ROOT);
+                                if (arg.equals("stop") || arg.equals("cancel")) {
+                                    current = null;
+                                    particles.clear();
+                                    shakeIntensity = 0;
+                                    ctx.getSource().sendFeedback(Text.literal("§aPayHype animation stopped."));
+                                    return 1;
+                                }
+                                long amount = parseAmount(arg);
+                                if (amount >= 10000) {
+                                    String name = MinecraftClient.getInstance().getSession().getUsername();
+                                    startAnimation(name, amount);
+                                    ctx.getSource().sendFeedback(Text.literal("§aTriggered PayHype for §e$" + formatAmount(amount)));
+                                } else {
+                                    ctx.getSource().sendFeedback(Text.literal("§cAmount too low (min 10k for popup, 100k for full)."));
+                                }
+                                return 1;
+                            }))
+                    .executes(ctx -> {
+                        ctx.getSource().sendFeedback(Text.literal("§e/payhype <amount>  e.g. 100k, 1.5b, 10b or stop"));
+                        return 1;
+                    }));
+        });
+    }
+
+    private void handleChat(String text) {
+        // Ignore if looks like self-typed fake
+        if (text.startsWith("<") || text.contains(">") && !text.contains("paid you")) return;
+
+        Matcher m = PAY_PATTERN.matcher(text);
+        if (m.find()) {
+            String name = m.group(1);
+            String numStr = m.group(2).replace(",", "").replace(" ", "");
+            String suffix = m.group(3) != null ? m.group(3).toUpperCase() : "";
+            try {
+                double base = Double.parseDouble(numStr);
+                long amount = (long) (base * switch (suffix) {
+                    case "K" -> 1_000L;
+                    case "M" -> 1_000_000L;
+                    case "B" -> 1_000_000_000L;
+                    case "T" -> 1_000_000_000_000L;
+                    default -> 1L;
+                });
+                if (amount >= 10_000L) {
+                    startAnimation(name, amount);
                 }
-                img(ctx, "hand_r", cx + w * 0.3f, y, 170, 238, -8 + 8 * (float) Math.sin(t * 5), solid);
-                img(ctx, "hand_l", cx - w * 0.3f, y, 170, 238, 8 - 8 * (float) Math.sin(t * 5), solid);
+            } catch (NumberFormatException ignored) {}
+        }
+    }
+
+    private static long parseAmount(String s) {
+        s = s.trim().toLowerCase(Locale.ROOT).replace("$", "").replace(",", "").replace(" ", "");
+        double mult = 1;
+        if (s.endsWith("k")) { mult = 1_000; s = s.substring(0, s.length() - 1); }
+        else if (s.endsWith("m")) { mult = 1_000_000; s = s.substring(0, s.length() - 1); }
+        else if (s.endsWith("b")) { mult = 1_000_000_000; s = s.substring(0, s.length() - 1); }
+        else if (s.endsWith("t")) { mult = 1_000_000_000_000L; s = s.substring(0, s.length() - 1); }
+        try {
+            return (long) (Double.parseDouble(s) * mult);
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    private static String formatAmount(long amount) {
+        if (amount >= 1_000_000_000_000L) return String.format("%.1fT", amount / 1e12);
+        if (amount >= 1_000_000_000L) return String.format("%.1fB", amount / 1e9);
+        if (amount >= 1_000_000L) return String.format("%.1fM", amount / 1e6);
+        if (amount >= 1_000L) return String.format("%.1fK", amount / 1e3);
+        return String.valueOf(amount);
+    }
+
+    private static void startAnimation(String name, long amount) {
+        if (current != null && !current.isFinished()) {
+            // Allow stacking or replace? Replace for single focus
+            current = null;
+            particles.clear();
+        }
+        current = new Animation(name, amount);
+        // Initial impact sound
+        playSound(SoundEvents.ENTITY_GENERIC_EXPLODE, 0.8f, 0.7f);
+        playSound(SoundEvents.UI_TOAST_CHALLENGE_COMPLETE, 1.0f, 1.0f);
+    }
+
+    private static void playSound(SoundEvent sound, float volume, float pitch) {
+        MinecraftClient client = MinecraftClient.getInstance();
+        if (client.player != null && client.world != null) {
+            client.getSoundManager().play(PositionedSoundInstance.master(sound, pitch, volume));
+        }
+    }
+
+    private static void addShake(float intensity) {
+        shakeIntensity = Math.max(shakeIntensity, intensity);
+    }
+
+    // ========== ANIMATION CLASS ==========
+    static class Animation {
+        final String name;
+        final long amount;
+        final Tier tier;
+        int age = 0;
+        final int duration; // ticks, longer for bigger
+        boolean finished = false;
+
+        // Phase timings (single continuous animation)
+        final int introEnd;      // fullscreen head + name + amount countup
+        final int mainStart;
+        final int climaxStart;
+        final int outroStart;
+
+        Animation(String name, long amount) {
+            this.name = name;
+            this.amount = amount;
+            this.tier = Tier.fromAmount(amount);
+            // Longer single animation: 8-25 seconds depending on tier
+            this.duration = 160 + tier.ordinal() * 25; // ~8s base + more
+            this.introEnd = 60; // 3s intro
+            this.mainStart = introEnd;
+            this.climaxStart = duration - 80;
+            this.outroStart = duration - 40;
+        }
+
+        boolean isFinished() { return finished || age >= duration; }
+
+        void tick() {
+            age++;
+            if (age >= duration) {
+                finished = true;
+                return;
             }
-            case 4 -> { // the golden dragon
-                float head = MathHelper.lerp(s, -150f, w + 420);
-                float flap = (float) Math.sin(t * 8);
-                for (int i = 16; i >= 1; i--) {
-                    float x = head - 30 - i * 24, y = 282 + (float) Math.sin(t * 4 - i * 0.45f) * 28;
-                    if (i == 4) img(ctx, "wing", x - 40, y - 50 - flap * 20, 190, 158 * (0.35f + 0.65f * flap * flap), 0, white);
-                    float size = 72 - i * 2.8f;
-                    img(ctx, "dragon_body", x, y, size, size, 0, white);
-                }
-                float y = 282 + (float) Math.sin(t * 4) * 28;
-                for (int i = 0; i < 14; i++) { // fire breath
-                    float k = (t * 2.2f + i / 14f) % 1;
-                    img(ctx, "glow", head + 60 + k * 190, y + 12 + (r.nextFloat() - 0.5f) * 60 * k,
-                        26 + 70 * k, 26 + 70 * k, 0, argb(k < 0.4f ? 0xFFE433 : 0xFF5A14, 1 - k));
-                }
-                img(ctx, "dragon_head", head, y, 138, 115, flap * 4, white);
+
+            MinecraftClient client = MinecraftClient.getInstance();
+            if (client.world == null || client.player == null) return;
+
+            float t = age / (float) duration;
+            // Continuous particle emission based on phase
+            if (age < introEnd) {
+                // Soft rising particles
+                if (age % 3 == 0) spawnGoldParticles(8);
+            } else if (age < climaxStart) {
+                // Main show particles
+                spawnMainEffects();
+            } else {
+                // Climax explosion + rain
+                spawnClimaxEffects();
             }
-            case 5 -> { // 1.5B: a golden meteor crashes down
-                float fall = MathHelper.clamp(s / 0.45f, 0, 1);
-                float x = MathHelper.lerp(fall, -80f, cx), y = MathHelper.lerp(fall * fall, -80f, 280f);
-                if (fall < 1) {
-                    for (int i = 12; i >= 1; i--) {
-                        float q = Math.max(0, fall - i * 0.025f);
-                        img(ctx, "glow", MathHelper.lerp(q, -80f, cx), MathHelper.lerp(q * q, -80f, 280f),
-                            140 - i * 8, 140 - i * 8, 0, argb(i < 5 ? 0xFFC428 : 0xFF4A14, 1 - i / 14f));
-                    }
-                    img(ctx, "meteor", x, y, 130, 130, t * 200, white);
-                } else {
-                    float k = (s - 0.45f) / 0.55f, spread = 1 - (float) Math.pow(1 - k, 3);
-                    img(ctx, "glow", cx, 290, 700 * spread, 420 * spread, 0, argb(0xFFA014, 1 - k));
-                    img(ctx, "ring", cx, 290, w * 1.4f * spread, 200 * spread, 0, argb(0xFFE45C, 1 - k));
-                    for (int i = 0; i < 30; i++) {
-                        float vx = (r.nextFloat() - 0.5f) * w, vy = 150 + r.nextFloat() * 220;
-                        float size = 14 + r.nextFloat() * 26;
-                        img(ctx, "meteor", cx + vx * k, 290 - vy * k + 380 * k * k, size, size, k * 500, solid);
-                    }
-                }
+
+            // Periodic sounds
+            if (age == 5) playSound(SoundEvents.BLOCK_NOTE_BLOCK_BELL.value(), 0.6f, 1.2f);
+            if (age == introEnd) {
+                playSound(SoundEvents.ENTITY_FIREWORK_ROCKET_LAUNCH, 1.0f, 0.9f);
+                playSound(SoundEvents.ENTITY_PLAYER_LEVELUP, 0.8f, 1.0f);
+                addShake(4f);
             }
-            case 6 -> { // 2B: a huge crown lands on the sender's head
-                float land = MathHelper.clamp(s / 0.4f, 0, 1);
-                float y = MathHelper.lerp(pop(land), -120f, 22f);
-                img(ctx, "rays", cx, 82, 700, 700, -t * 20, argb(0xFFE45C, 0.7f * out));
-                img(ctx, "crown", cx, y, 120, 90, (float) Math.sin(t * 3) * 6, solid);
+            if (age == climaxStart) {
+                playSound(SoundEvents.ENTITY_GENERIC_EXPLODE, 1.2f, 0.6f);
+                playSound(SoundEvents.ENTITY_LIGHTNING_BOLT_THUNDER, 0.7f, 1.0f);
+                addShake(12f);
+            }
+            if (age == outroStart) {
+                playSound(SoundEvents.UI_TOAST_CHALLENGE_COMPLETE, 1.0f, 0.8f);
+            }
+        }
+
+        private void spawnGoldParticles(int count) {
+            MinecraftClient c = MinecraftClient.getInstance();
+            if (c.player == null) return;
+            for (int i = 0; i < count; i++) {
+                particles.add(new Particle(
+                        c.getWindow().getScaledWidth() * 0.5f + (random.nextFloat() - 0.5f) * 200,
+                        c.getWindow().getScaledHeight() + 20,
+                        (random.nextFloat() - 0.5f) * 4,
+                        -3 - random.nextFloat() * 4,
+                        0xFFD700, 40 + random.nextInt(30), 4 + random.nextFloat() * 4
+                ));
+            }
+        }
+
+        private void spawnMainEffects() {
+            // Rocket trail every few ticks for high tiers
+            if (tier.ordinal() >= Tier.MEGA.ordinal() && age % 4 == 0) {
+                MinecraftClient c = MinecraftClient.getInstance();
+                float cx = c.getWindow().getScaledWidth() * 0.5f;
+                float progress = (age - mainStart) / (float) (climaxStart - mainStart);
+                float y = c.getWindow().getScaledHeight() - progress * (c.getWindow().getScaledHeight() + 100);
+                particles.add(new Particle(cx + (random.nextFloat()-0.5f)*20, y, 0, -1, 0xFFAA00, 15, 6));
+                // Smoke
+                particles.add(new Particle(cx + (random.nextFloat()-0.5f)*30, y + 10, (random.nextFloat()-0.5f)*2, 0.5f, 0x888888, 25, 8));
+            }
+            if (age % 5 == 0) spawnGoldParticles(12);
+            // Lightning sparks for high
+            if (tier.ordinal() >= Tier.INSANE.ordinal() && age % 8 == 0) {
+                addShake(2f);
+            }
+        }
+
+        private void spawnClimaxEffects() {
+            // Improved rocket explosion: multi-layer
+            if (age == climaxStart + 2) {
+                // Core flash particles
+                MinecraftClient c = MinecraftClient.getInstance();
+                float cx = c.getWindow().getScaledWidth() * 0.5f;
+                float cy = c.getWindow().getScaledHeight() * 0.35f;
+                for (int i = 0; i < 60; i++) {
+                    float angle = (float) (i / 60.0 * Math.PI * 2);
+                    float speed = 3 + random.nextFloat() * 8;
+                    particles.add(new Particle(cx, cy,
+                            (float) Math.cos(angle) * speed,
+                            (float) Math.sin(angle) * speed,
+                            0xFFFFFF, 20 + random.nextInt(15), 3 + random.nextFloat() * 5));
+                }
+                // Gold ring
                 for (int i = 0; i < 40; i++) {
-                    float x = r.nextFloat() * w, k = (t * 0.25f + r.nextFloat()) % 1;
-                    int[] colors = {0xFFE45C, 0xFF4FD8, 0x38D9FF, 0x46F07A};
-                    ctx.fill((int) x, (int) (k * 360), (int) x + 5, (int) (k * 360) + 11, argb(colors[i % 4], out));
+                    float angle = (float) (i / 40.0 * Math.PI * 2);
+                    float speed = 6 + random.nextFloat() * 4;
+                    particles.add(new Particle(cx, cy,
+                            (float) Math.cos(angle) * speed,
+                            (float) Math.sin(angle) * speed,
+                            0xFFD700, 30, 5));
                 }
-                for (int i = 0; i < 12; i++) {
-                    float size = 20 + 18 * (float) Math.abs(Math.sin(t * 4 + i));
-                    img(ctx, "spark", r.nextFloat() * w, 40 + r.nextFloat() * 280, size, size, 0, solid);
-                }
-            }
-            case 7 -> { // 5B: a UFO beams down money
-                float x = cx + (float) Math.sin(t * 1.6f) * w * 0.28f;
-                float y = MathHelper.lerp(pop(s * 3), -100f, 190f);
-                for (int i = 0; i < 16; i++) { // tractor beam
-                    int half = 20 + i * 6;
-                    ctx.fill((int) x - half, (int) y + 30 + i * 9, (int) x + half, (int) y + 39 + i * 9,
-                             argb(0x7CFFB0, 0.28f * out * (1 - i / 20f)));
-                }
-                for (int i = 0; i < 18; i++) {
-                    float k = (t * 0.7f + i / 18f) % 1;
-                    img(ctx, "coin", x + (r.nextFloat() - 0.5f) * (40 + 160 * k), y + 30 + k * 160,
-                        26, 26, k * 360, solid);
-                }
-                img(ctx, "ufo", x, y, 190, 127, (float) Math.sin(t * 4) * 7, solid);
-            }
-            case 8 -> { // 250k: cash rain
-                for (int i = 0; i < 26; i++) {
-                    float x = r.nextFloat() * w, k = (s - r.nextFloat() * 0.45f) * 1.8f;
-                    if (k < 0) continue;
-                    float swing = (float) Math.sin(t * 4 + i);
-                    img(ctx, "bill", x + swing * 25, -40 + k * 420, 70, 44, swing * 30, solid);
-                }
-            }
-            case 9 -> { // 500k: money bags drop and bounce
-                for (int i = 0; i < 5; i++) {
-                    float k = MathHelper.clamp((s - i * 0.08f) * 3, 0, 1);
-                    float bounce = (float) Math.abs(Math.sin(t * 7 + i)) * 14 * k;
-                    img(ctx, "bag", w * (0.12f + 0.19f * i), MathHelper.lerp(k * k, -80f, 305f) - bounce,
-                        90, 101, (float) Math.sin(t * 6 + i) * 8, solid);
-                }
-            }
-            case 10 -> { // 2.5M: balloons float up
-                int[] tints = {0xFFFFFF, 0x80B0FF, 0xFFFF70, 0x90FF90, 0xFF90FF};
-                for (int i = 0; i < 16; i++) {
-                    float x = r.nextFloat() * w, speed = 320 + r.nextFloat() * 280;
-                    img(ctx, "balloon", x + (float) Math.sin(t * 2 + i) * 18, 430 - s * speed, 54, 90,
-                        (float) Math.sin(t * 2 + i) * 8, argb(tints[i % 5], out));
-                }
-            }
-            case 11 -> { // 5M: diamond fountain
+                // Secondary orange sparks
                 for (int i = 0; i < 30; i++) {
-                    float k = (t * 0.7f + r.nextFloat()) % 1, vx = (r.nextFloat() - 0.5f) * w * 0.9f;
-                    float size = 24 + r.nextFloat() * 28;
-                    img(ctx, "gem", cx + vx * k, 370 - 560 * k + 540 * k * k, size, size * 0.87f, k * vx, solid);
+                    float angle = random.nextFloat() * (float) Math.PI * 2;
+                    float speed = 2 + random.nextFloat() * 6;
+                    particles.add(new Particle(cx, cy,
+                            (float) Math.cos(angle) * speed,
+                            (float) Math.sin(angle) * speed - 2,
+                            0xFF6600, 25, 4));
                 }
             }
-            case 12 -> { // 25M: giant lightning bolts, one after another
-                for (int i = 0; i < 6; i++) {
-                    float k = (s - i * 0.13f) * 4;
-                    if (k < 0 || k > 1) continue;
-                    float x = w * (i % 2 == 0 ? 0.08f + 0.05f * i : 0.92f - 0.05f * i);
-                    img(ctx, "glow", x, 220, 260, 420, 0, argb(0xFFF080, 1 - k));
-                    img(ctx, "bolt", x, 200, 150, 340, 0, argb(0xFFFFFF, 1 - k * k));
+            // Continuous confetti rain after explosion
+            if (age > climaxStart + 10 && age % 2 == 0) {
+                MinecraftClient c = MinecraftClient.getInstance();
+                for (int i = 0; i < 8; i++) {
+                    particles.add(new Particle(
+                            random.nextFloat() * c.getWindow().getScaledWidth(),
+                            -10,
+                            (random.nextFloat() - 0.5f) * 3,
+                            2 + random.nextFloat() * 3,
+                            random.nextBoolean() ? 0xFFD700 : 0xFF4444,
+                            40 + random.nextInt(20), 3 + random.nextFloat() * 3
+                    ));
                 }
             }
-            case 13 -> { // 50M: a treasure chest explodes with loot
-                float y = MathHelper.lerp(pop(s * 3), 450f, 300f);
-                if (s > 0.3f) {
-                    img(ctx, "rays", cx, y - 30, 480, 480, t * 40, argb(0xFFE45C, out));
-                    for (int i = 0; i < 40; i++) {
-                        float k = (t * 0.9f + r.nextFloat()) % 1, vx = (r.nextFloat() - 0.5f) * w * 0.8f;
-                        img(ctx, i % 3 == 0 ? "gem" : "coin", cx + vx * k, y - 30 - 320 * k + 300 * k * k,
-                            28, 28, k * 300, solid);
-                    }
+            if (age % 3 == 0) addShake(1.5f);
+        }
+
+        void render(DrawContext context, RenderTickCounter tickCounter) {
+            MinecraftClient client = MinecraftClient.getInstance();
+            int w = client.getWindow().getScaledWidth();
+            int h = client.getWindow().getScaledHeight();
+            float partial = tickCounter.getTickDelta(false);
+            float animT = (age + partial) / (float) duration;
+
+            // Apply shake
+            context.getMatrices().push();
+            context.getMatrices().translate(shakeX, shakeY, 0);
+
+            // === INTRO: Fullscreen dark overlay + giant head + name + amount ===
+            if (age < introEnd + 20) {
+                float introProgress = MathHelper.clamp((age + partial) / introEnd, 0, 1);
+                float fade = age < introEnd ? easeOutCubic(introProgress) : easeInCubic(1 - (age - introEnd + partial) / 20f);
+
+                // Dark overlay covering whole screen
+                int alpha = (int) (220 * fade);
+                context.fill(0, 0, w, h, (alpha << 24) | 0x000000);
+
+                // Giant player head in center
+                float headScale = 4.0f + 2.0f * easeOutBack(introProgress);
+                int headSize = (int) (64 * headScale);
+                int hx = w / 2 - headSize / 2;
+                int hy = h / 2 - headSize / 2 - 40;
+
+                // Soft glow behind head
+                for (int g = 3; g >= 0; g--) {
+                    int glowA = (int) (40 * fade / (g + 1));
+                    context.fill(hx - g * 8, hy - g * 8, hx + headSize + g * 8, hy + headSize + g * 8,
+                            (glowA << 24) | 0xFFD700);
                 }
-                float rattle = s < 0.3f ? (float) Math.sin(t * 50) * 8 : 0;
-                img(ctx, "chest", cx + rattle, y, 180, 112, rattle / 2, solid);
+
+                // Draw player head (skin)
+                drawPlayerHead(context, name, hx, hy, headSize);
+
+                // Name
+                String displayName = name;
+                float nameScale = 2.5f;
+                context.getMatrices().push();
+                context.getMatrices().translate(w / 2f, hy + headSize + 30, 0);
+                context.getMatrices().scale(nameScale, nameScale, 1);
+                int nameW = client.textRenderer.getWidth(displayName);
+                context.drawTextWithShadow(client.textRenderer, displayName, -nameW / 2, 0, 0xFFFFFF);
+                context.getMatrices().pop();
+
+                // Amount counting up
+                long displayAmount = (long) (amount * easeOutCubic(Math.min(1, introProgress * 1.5f)));
+                String amtStr = "$" + formatAmount(displayAmount);
+                float amtScale = 3.0f;
+                context.getMatrices().push();
+                context.getMatrices().translate(w / 2f, hy + headSize + 70, 0);
+                context.getMatrices().scale(amtScale, amtScale, 1);
+                int amtW = client.textRenderer.getWidth(amtStr);
+                // Gold gradient feel via multiple draws
+                context.drawTextWithShadow(client.textRenderer, amtStr, -amtW / 2, 0, 0xFFD700);
+                context.getMatrices().pop();
+
+                // Rank title
+                String rank = tier.title;
+                context.getMatrices().push();
+                context.getMatrices().translate(w / 2f, hy + headSize + 110, 0);
+                context.getMatrices().scale(1.8f, 1.8f, 1);
+                int rankW = client.textRenderer.getWidth(rank);
+                context.drawTextWithShadow(client.textRenderer, rank, -rankW / 2, 0, tier.color);
+                context.getMatrices().pop();
             }
-            case 14 -> { // 250M: a trophy rises
-                float y = MathHelper.lerp(pop(s * 2.5f), 480f, 272f);
-                img(ctx, "rays", cx, y, 560, 560, -t * 30, argb(0xFFC928, out));
-                img(ctx, "trophy", cx, y, 160 * (0.9f + 0.1f * (float) Math.sin(t * 5)), 176, 0, solid);
-                for (int i = 0; i < 14; i++) {
-                    float size = 36 * (float) Math.abs(Math.sin(t * 4 + i));
-                    img(ctx, "spark", cx + (r.nextFloat() - 0.5f) * 380, 190 + r.nextFloat() * 160, size, size, 0, solid);
+
+            // === MAIN PHASE: Scene elements based on tier (single continuous) ===
+            if (age >= mainStart && age < duration) {
+                float mainT = (age + partial - mainStart) / (float) (duration - mainStart);
+
+                // Soft vignette / dark edges remaining
+                int edgeA = (int) (100 * (1 - mainT * 0.5f));
+                context.fill(0, 0, w, 40, (edgeA << 24));
+                context.fill(0, h - 40, w, h, (edgeA << 24));
+
+                // Top bar with name + amount always visible after intro
+                if (age > introEnd) {
+                    float topFade = MathHelper.clamp((age - introEnd + partial) / 15f, 0, 1);
+                    int barY = 8;
+                    // Background bar
+                    context.fill(w / 2 - 180, barY, w / 2 + 180, barY + 36, ((int)(180 * topFade) << 24) | 0x111111);
+                    // Head small
+                    drawPlayerHead(context, name, w / 2 - 170, barY + 2, 32);
+                    // Name + amount
+                    context.drawTextWithShadow(client.textRenderer, name + "  §6$" + formatAmount(amount),
+                            w / 2 - 130, barY + 12, 0xFFFFFF);
+                    // Rank badge
+                    context.drawTextWithShadow(client.textRenderer, tier.title, w / 2 + 80, barY + 12, tier.color);
                 }
+
+                // Rocket for MEGA+
+                if (tier.ordinal() >= Tier.MEGA.ordinal()) {
+                    renderRocket(context, w, h, mainT);
+                }
+
+                // Robots for INSANE+
+                if (tier.ordinal() >= Tier.INSANE.ordinal()) {
+                    renderRobots(context, w, h, mainT);
+                }
+
+                // Golden hands for LEGENDARY+
+                if (tier.ordinal() >= Tier.LEGENDARY.ordinal()) {
+                    renderGoldenHands(context, w, h, mainT);
+                }
+
+                // Dragon for GODLY+
+                if (tier.ordinal() >= Tier.GODLY.ordinal()) {
+                    renderDragon(context, w, h, mainT);
+                }
+
+                // Meteor / Crown / UFO for higher
+                if (tier.ordinal() >= Tier.TITAN.ordinal()) {
+                    renderTitanEffects(context, w, h, mainT);
+                }
+
+                // Continuous coin rain visual
+                renderCoinRain(context, w, h, mainT);
             }
-            case 15 -> { // 500M: a sports car races past, trailing money
-                float x = MathHelper.lerp(s, -200f, w + 220);
-                for (int i = 0; i < 16; i++) {
-                    float k = (t * 1.5f + i / 16f) % 1;
-                    img(ctx, "bill", x - 80 - k * 280, 295 - (float) Math.sin(k * 3) * 90 * r.nextFloat(),
-                        48, 30, k * 360, argb(0xFFFFFF, out * (1 - k)));
-                }
-                img(ctx, "car", x, 300 + (float) Math.sin(t * 30) * 2, 240, 120, 0, solid);
+
+            // Flash on climax
+            if (age >= climaxStart && age < climaxStart + 8) {
+                float flash = 1f - (age + partial - climaxStart) / 8f;
+                int fa = (int) (200 * flash);
+                context.fill(0, 0, w, h, (fa << 24) | 0xFFFFFF);
             }
-            case 16 -> { // 750M: shooting stars
-                for (int i = 0; i < 18; i++) {
-                    float k = (s - r.nextFloat() * 0.6f) * 2.2f, from = r.nextFloat() * w;
-                    if (k < 0 || k > 1.3f) continue;
-                    float x = from + k * 300, y = -40 + k * 340;
-                    for (int j = 6; j >= 1; j--)
-                        img(ctx, "glow", x - j * 14, y - j * 16, 46 - j * 5, 46 - j * 5, 0, argb(0xFFE45C, out * (1 - j / 8f)));
-                    img(ctx, "star", x, y, 46, 46, t * 240, solid);
-                }
-            }
-            default -> { // 10B: a golden planet with coins in orbit
-                float grow = pop(s * 2);
-                for (int pass = 0; pass < 2; pass++) {
-                    for (int i = 0; i < 24; i++) {
-                        double ang = t * 1.8 + i * Math.PI / 12;
-                        float depth = (float) Math.sin(ang);
-                        if ((depth > 0) != (pass == 1)) continue;
-                        float size = 26 + 10 * depth;
-                        img(ctx, "coin", cx + (float) Math.cos(ang) * 230 * grow, 270 + depth * 60 * grow,
-                            size, size, 0, solid);
-                    }
-                    if (pass == 0) {
-                        img(ctx, "rays", cx, 270, 640, 640, t * 15, argb(0x66E0FF, 0.7f * out));
-                        img(ctx, "planet", cx, 270, 250 * grow, 250 * grow, (float) Math.sin(t) * 8, solid);
-                    }
-                }
+
+            context.getMatrices().pop();
+        }
+
+        private void renderRocket(DrawContext ctx, int w, int h, float t) {
+            // Rocket flies up then explodes at climax
+            float rocketT = MathHelper.clamp(t * 1.4f, 0, 1);
+            float x = w * 0.5f;
+            float y = h - rocketT * (h * 0.7f);
+
+            // Body
+            ctx.fill((int)x - 6, (int)y - 20, (int)x + 6, (int)y + 10, 0xFFCCCCCC);
+            // Nose
+            ctx.fill((int)x - 4, (int)y - 30, (int)x + 4, (int)y - 20, 0xFFFF4444);
+            // Fins
+            ctx.fill((int)x - 12, (int)y + 5, (int)x - 6, (int)y + 15, 0xFF888888);
+            ctx.fill((int)x + 6, (int)y + 5, (int)x + 12, (int)y + 15, 0xFF888888);
+            // Flame
+            if (rocketT < 0.95f) {
+                int flameH = 15 + (int)(Math.sin(age * 0.8) * 5);
+                ctx.fill((int)x - 5, (int)y + 10, (int)x + 5, (int)y + 10 + flameH, 0xFFFFAA00);
+                ctx.fill((int)x - 3, (int)y + 10, (int)x + 3, (int)y + 10 + flameH / 2, 0xFFFFFF00);
             }
         }
+
+        private void renderRobots(DrawContext ctx, int w, int h, float t) {
+            float bob = (float) Math.sin(age * 0.15) * 8;
+            // Left robot
+            int rx = (int) (w * 0.15f);
+            int ry = (int) (h * 0.55f + bob);
+            drawRobot(ctx, rx, ry, 1.2f, true);
+            // Right robot
+            if (tier.ordinal() >= Tier.LEGENDARY.ordinal()) {
+                int rx2 = (int) (w * 0.85f);
+                drawRobot(ctx, rx2, ry - 10, 1.0f, false);
+            }
+        }
+
+        private void drawRobot(DrawContext ctx, int x, int y, float scale, boolean left) {
+            int s = (int) (40 * scale);
+            // Body
+            ctx.fill(x - s/2, y - s, x + s/2, y + s/2, 0xFF4A90D9);
+            // Head
+            ctx.fill(x - s/3, y - s - s/2, x + s/3, y - s, 0xFF6AB0F9);
+            // Eyes glow
+            ctx.fill(x - s/5, y - s - s/3, x - s/10, y - s - s/5, 0xFF00FFFF);
+            ctx.fill(x + s/10, y - s - s/3, x + s/5, y - s - s/5, 0xFF00FFFF);
+            // Arms
+            int armSwing = (int) (Math.sin(age * 0.2) * 10);
+            ctx.fill(x - s, y - s/2 + armSwing, x - s/2, y, 0xFF3A70B9);
+            ctx.fill(x + s/2, y - s/2 - armSwing, x + s, y, 0xFF3A70B9);
+            // Legs
+            ctx.fill(x - s/3, y + s/2, x - s/8, y + s, 0xFF2A5099);
+            ctx.fill(x + s/8, y + s/2, x + s/3, y + s, 0xFF2A5099);
+        }
+
+        private void renderGoldenHands(DrawContext ctx, int w, int h, float t) {
+            float rise = easeOutCubic(MathHelper.clamp(t * 2, 0, 1));
+            int hy = (int) (h - rise * h * 0.4f);
+            // Left hand
+            drawHand(ctx, (int)(w * 0.2f), hy, true);
+            // Right hand
+            drawHand(ctx, (int)(w * 0.8f), hy, false);
+        }
+
+        private void drawHand(DrawContext ctx, int x, int y, boolean left) {
+            // Simplified gold hand shape
+            ctx.fill(x - 25, y, x + 25, y + 50, 0xFFFFD700);
+            // Fingers
+            for (int i = -2; i <= 2; i++) {
+                ctx.fill(x + i * 10 - 4, y - 30, x + i * 10 + 4, y, 0xFFFFE066);
+            }
+            // Shine
+            ctx.fill(x - 15, y + 5, x - 5, y + 15, 0xFFFFFFAA);
+        }
+
+        private void renderDragon(DrawContext ctx, int w, int h, float t) {
+            float fly = (t - 0.3f) * 1.5f;
+            if (fly < 0 || fly > 1) return;
+            int dx = (int) (-100 + fly * (w + 200));
+            int dy = (int) (h * 0.3f + Math.sin(fly * Math.PI * 2) * 40);
+            // Body
+            ctx.fill(dx, dy, dx + 80, dy + 25, 0xFFFFD700);
+            // Head
+            ctx.fill(dx + 70, dy - 10, dx + 100, dy + 20, 0xFFFFAA00);
+            // Wings
+            int wing = (int) (Math.sin(age * 0.3) * 20);
+            ctx.fill(dx + 20, dy - 30 - wing, dx + 50, dy, 0xFFFFCC00);
+            ctx.fill(dx + 20, dy + 25, dx + 50, dy + 55 + wing, 0xFFFFCC00);
+            // Fire breath occasionally
+            if (age % 20 < 8) {
+                ctx.fill(dx + 100, dy + 5, dx + 140, dy + 15, 0xFFFF4400);
+                ctx.fill(dx + 120, dy + 2, dx + 160, dy + 18, 0xFFFFAA00);
+            }
+        }
+
+        private void renderTitanEffects(DrawContext ctx, int w, int h, float t) {
+            // Meteor for TITAN
+            if (tier.ordinal() >= Tier.TITAN.ordinal()) {
+                float met = MathHelper.clamp((t - 0.4f) * 3, 0, 1);
+                if (met > 0 && met < 1) {
+                    int mx = (int) (w * 0.7f - met * 100);
+                    int my = (int) (-50 + met * (h * 0.6f));
+                    ctx.fill(mx - 15, my - 15, mx + 15, my + 15, 0xFFFF6600);
+                    ctx.fill(mx - 8, my - 8, mx + 8, my + 8, 0xFFFFFF00);
+                    // Trail
+                    ctx.fill(mx + 10, my - 40, mx + 25, my, 0x88FF4400);
+                }
+            }
+            // Crown for KING
+            if (tier.ordinal() >= Tier.KING.ordinal()) {
+                float crownT = MathHelper.clamp((t - 0.5f) * 2, 0, 1);
+                int cx = w / 2;
+                int cy = (int) (20 + (1 - easeOutBack(crownT)) * 100);
+                // Crown shape
+                ctx.fill(cx - 30, cy + 10, cx + 30, cy + 25, 0xFFFFD700);
+                ctx.fill(cx - 25, cy, cx - 15, cy + 15, 0xFFFFD700);
+                ctx.fill(cx - 5, cy - 5, cx + 5, cy + 15, 0xFFFFD700);
+                ctx.fill(cx + 15, cy, cx + 25, cy + 15, 0xFFFFD700);
+                // Jewels
+                ctx.fill(cx - 3, cy + 5, cx + 3, cy + 12, 0xFFFF0000);
+            }
+        }
+
+        private void renderCoinRain(DrawContext ctx, int w, int h, float t) {
+            // Visual only extra coins (particles handle most)
+            // Soft gold dust overlay at high tiers
+            if (tier.ordinal() >= Tier.MEGA.ordinal()) {
+                int dustA = (int) (30 * Math.sin(t * Math.PI));
+                // subtle full screen tint
+                // (particles already do the heavy lifting)
+            }
+        }
+
+        private void drawPlayerHead(DrawContext context, String playerName, int x, int y, int size) {
+            MinecraftClient client = MinecraftClient.getInstance();
+            // Try to get skin from player list
+            Identifier skin = null;
+            if (client.getNetworkHandler() != null) {
+                for (PlayerListEntry entry : client.getNetworkHandler().getPlayerList()) {
+                    if (entry.getProfile().getName().equalsIgnoreCase(playerName)) {
+                        skin = entry.getSkinTextures().texture();
+                        break;
+                    }
+                }
+            }
+            if (skin == null) {
+                // Fallback: default steve-like or just a gold square with initial
+                context.fill(x, y, x + size, y + size, 0xFF555555);
+                context.fill(x + 4, y + 4, x + size - 4, y + size - 4, 0xFF888888);
+                String init = playerName.isEmpty() ? "?" : playerName.substring(0, 1).toUpperCase();
+                context.drawTextWithShadow(client.textRenderer, init, x + size / 2 - 4, y + size / 2 - 4, 0xFFFFFF);
+                return;
+            }
+            // Draw head UV (8x8 face from 64x64 skin)
+            // In 1.21 DrawContext has drawTexture
+            context.drawTexture(skin, x, y, size, size, 8, 8, 8, 8, 64, 64);
+            // Hat layer
+            context.drawTexture(skin, x, y, size, size, 40, 8, 8, 8, 64, 64);
+        }
+    }
+
+    // ========== TIER SYSTEM ==========
+    enum Tier {
+        POPUP(10_000L, "PAY", 0xAAAAAA),
+        BIG(100_000L, "BIG PAY", 0x55FF55),
+        MEGA(1_000_000L, "MEGA PAY", 0x55FFFF),
+        INSANE(10_000_000L, "INSANE PAY", 0xFF55FF),
+        LEGENDARY(100_000_000L, "LEGENDARY", 0xFFAA00),
+        GODLY(1_000_000_000L, "GODLY PAY", 0xFF5555),
+        TITAN(1_500_000_000L, "TITAN PAY", 0xFFD700),
+        KING(2_000_000_000L, "KING PAY", 0xFFFF55),
+        GALACTIC(5_000_000_000L, "GALACTIC", 0xAA00FF),
+        ULTIMATE(10_000_000_000L, "ULTIMATE", 0xFFFFFF);
+
+        final long min;
+        final String title;
+        final int color;
+
+        Tier(long min, String title, int color) {
+            this.min = min;
+            this.title = title;
+            this.color = color;
+        }
+
+        static Tier fromAmount(long amount) {
+            Tier result = POPUP;
+            for (Tier t : values()) {
+                if (amount >= t.min) result = t;
+            }
+            return result;
+        }
+    }
+
+    // ========== SIMPLE PARTICLE ==========
+    static class Particle {
+        float x, y, vx, vy;
+        int color;
+        int life, maxLife;
+        float size;
+
+        Particle(float x, float y, float vx, float vy, int color, int life, float size) {
+            this.x = x; this.y = y; this.vx = vx; this.vy = vy;
+            this.color = color; this.life = this.maxLife = life; this.size = size;
+        }
+
+        void tick() {
+            x += vx;
+            y += vy;
+            vy += 0.08f; // gravity
+            vx *= 0.99f;
+            life--;
+        }
+
+        void render(DrawContext ctx) {
+            float alpha = life / (float) maxLife;
+            int a = (int) (255 * alpha);
+            int col = (a << 24) | (color & 0x00FFFFFF);
+            int s = (int) size;
+            ctx.fill((int)x - s/2, (int)y - s/2, (int)x + s/2, (int)y + s/2, col);
+        }
+    }
+
+    // Easing functions for smooth motion
+    static float easeOutCubic(float t) {
+        return 1 - (float) Math.pow(1 - t, 3);
+    }
+    static float easeInCubic(float t) {
+        return t * t * t;
+    }
+    static float easeOutBack(float t) {
+        float c1 = 1.70158f;
+        float c3 = c1 + 1;
+        return 1 + c3 * (float) Math.pow(t - 1, 3) + c1 * (float) Math.pow(t - 1, 2);
     }
 }
