@@ -160,9 +160,9 @@ public class PayHype implements ClientModInitializer {
             particles.clear();
         }
         current = new Animation(name, amount);
-        // Fixed for 1.21.4: RegistryEntry.Reference needs .value()
+        // Some SoundEvents are RegistryEntry.Reference, others are direct SoundEvent
         playSound(SoundEvents.ENTITY_GENERIC_EXPLODE.value(), 0.8f, 0.7f);
-        playSound(SoundEvents.UI_TOAST_CHALLENGE_COMPLETE.value(), 1.0f, 1.0f);
+        playSound(SoundEvents.UI_TOAST_CHALLENGE_COMPLETE, 1.0f, 1.0f);
     }
 
     private static void playSound(SoundEvent sound, float volume, float pitch) {
@@ -223,17 +223,17 @@ public class PayHype implements ClientModInitializer {
 
             if (age == 5) playSound(SoundEvents.BLOCK_NOTE_BLOCK_BELL.value(), 0.6f, 1.2f);
             if (age == introEnd) {
-                playSound(SoundEvents.ENTITY_FIREWORK_ROCKET_LAUNCH.value(), 1.0f, 0.9f);
-                playSound(SoundEvents.ENTITY_PLAYER_LEVELUP.value(), 0.8f, 1.0f);
+                playSound(SoundEvents.ENTITY_FIREWORK_ROCKET_LAUNCH, 1.0f, 0.9f);
+                playSound(SoundEvents.ENTITY_PLAYER_LEVELUP, 0.8f, 1.0f);
                 addShake(4f);
             }
             if (age == climaxStart) {
                 playSound(SoundEvents.ENTITY_GENERIC_EXPLODE.value(), 1.2f, 0.6f);
-                playSound(SoundEvents.ENTITY_LIGHTNING_BOLT_THUNDER.value(), 0.7f, 1.0f);
+                playSound(SoundEvents.ENTITY_LIGHTNING_BOLT_THUNDER, 0.7f, 1.0f);
                 addShake(12f);
             }
             if (age == outroStart) {
-                playSound(SoundEvents.UI_TOAST_CHALLENGE_COMPLETE.value(), 1.0f, 0.8f);
+                playSound(SoundEvents.UI_TOAST_CHALLENGE_COMPLETE, 1.0f, 0.8f);
             }
         }
 
