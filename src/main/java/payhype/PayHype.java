@@ -21,45 +21,62 @@ import net.minecraft.util.Identifier;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.RotationAxis;
 
+import net.minecraft.client.render.RenderLayer;
 import java.util.ArrayDeque;
 import java.util.Random;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class PayHype implements ClientModInitializer {
-    static final double MINIMUM = 100_000;
+    static final double MINIMUM = 100_000;   // full show
+    static final double POPUP = 10_000;      // small popup only
+    static final double[] TIERS = {1e5, 2.5e5, 5e5, 1e6, 2.5e6, 5e6, 1e7, 2.5e7, 5e7,
+                                   1e8, 2.5e8, 5e8, 7.5e8, 1e9, 1.5e9, 2e9, 5e9, 1e10};
+    // the scene each tier unlocks
+    static final int[] SCENES = {0, 8, 9, 1, 10, 11, 2, 12, 13, 3, 14, 15, 16, 4, 5, 6, 7, 17};
 
     // Anchored to the whole line, so players typing a fake message in chat don't trigger it.
     static final Pattern PAY = Pattern.compile(
         "^(\\.?[A-Za-z0-9_]{1,16}) (?:has )?paid you \\$\\s?([0-9][0-9,]*(?:\\.[0-9]+)?)\\s?([KMBTQ])?\\.?$",
         Pattern.CASE_INSENSITIVE);
 
+    private static final int[] ADVANCE = {30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,30,36,30,30,57,30,30,30,30,30,30,30,27,30,27,30,57,34,50,53,59,57,56,47,57,54,30,30,30,30,30,30,30,64,58,66,63,48,48,66,63,28,51,61,43,79,65,68,55,68,57,54,52,61,63,90,62,59,52,30,30,30,30,67,30,59,59,53,59,54,33,59,59,28,28,54,28,90,59,56,59,59,39,49,37,59,55,75,52,55,44,30,30,30,30,30};
+    private static final long SLAM = 2200, INTRO = 3200, SCENE = 3800, OUTRO = 1200;
+
     private static final class Alert {
         final String name;
         final double amount;
-        final float power; // 0 at 100k, +1 for every 10x, no upper limit
+        final int tier;          // index into TIERS
         long start;
-        int booms;
+        int combo = 1, ticks, scene = -1;
+        boolean slammed, burst, slam2;
         volatile GameProfile profile;
 
         Alert(String name, double amount) {
             this.name = name;
             this.amount = amount;
-            this.power = (float) Math.log10(amount / MINIMUM);
+            int level = 0;
+            while (level + 1 < TIERS.length && amount >= TIERS[level + 1]) level++;
+            this.tier = level;
         }
 
-        long length() { return (long) (10000 + 1200 * power); }
-        int ticks, combo = 1;
-        boolean slammed, roared;
-        int coinSounds, launched, exploded, robotSounds;
-        int rockets() { return (int) Math.min(7, 2 + power); }
+        // the tier's own scene comes last, after up to three smaller ones
+        int scenes() { return Math.min(4, tier + 1); }
+        int id(int i) { return SCENES[tier - scenes() + 1 + i]; }
+        /** When scene "wanted" starts, or -1 if this show doesn't have it. */
+        long startOf(int wanted) {
+            for (int i = 0; i < scenes(); i++) if (id(i) == wanted) return INTRO + i * SCENE;
+            return -1;
+        }
+        long length() { return INTRO + scenes() * SCENE + OUTRO; }
     }
 
     private static final ArrayDeque<Alert> queue = new ArrayDeque<>();
     private static Alert current;
+    private record Popup(Alert alert, long start) {}
+    private static final java.util.List<Popup> popups = new java.util.ArrayList<>();
     private static long lastPay;
     private static int combo;
-    private static final long SLAM = 2600; // when the count-up finishes
 
     @Override
     public void onInitializeClient() {
@@ -69,17 +86,16 @@ public class PayHype implements ClientModInitializer {
         ClientTickEvents.END_CLIENT_TICK.register(this::tick);
         HudRenderCallback.EVENT.register((ctx, counter) -> render(ctx));
 
-        // /payhype 5m  -> preview an alert using your own head
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, access) -> dispatcher.register(
             ClientCommandManager.literal("payhype")
                 .then(ClientCommandManager.literal("stop").executes(c -> {
                     queue.clear();
                     current = null;
+                    popups.clear();
                     MinecraftClient.getInstance().getSoundManager().stopAll();
                     return 1;
                 }))
-                .then(
-                ClientCommandManager.argument("amount", StringArgumentType.word()).executes(c -> {
+                .then(ClientCommandManager.argument("amount", StringArgumentType.word()).executes(c -> {
                     String me = c.getSource().getPlayer().getGameProfile().getName();
                     handle(me + " paid you $" + StringArgumentType.getString(c, "amount"));
                     return 1;
@@ -91,22 +107,25 @@ public class PayHype implements ClientModInitializer {
         if (!m.matches()) return;
         double amount = Double.parseDouble(m.group(2).replace(",", ""));
         String suffix = m.group(3);
-        if (suffix != null) {
-            amount *= Math.pow(1000, "KMBTQ".indexOf(suffix.toUpperCase()) + 1);
-        }
-        if (amount < MINIMUM) return;
+        if (suffix != null) amount *= Math.pow(1000, "KMBTQ".indexOf(suffix.toUpperCase()) + 1);
+        if (amount < POPUP) return;
 
         Alert a = new Alert(m.group(1), amount);
-        PlayerListEntry entry = MinecraftClient.getInstance().getNetworkHandler() == null ? null
-            : MinecraftClient.getInstance().getNetworkHandler().getPlayerListEntry(a.name);
+        var net = MinecraftClient.getInstance().getNetworkHandler();
+        PlayerListEntry entry = net == null ? null : net.getPlayerListEntry(a.name);
         if (entry != null) a.profile = entry.getProfile();
         if (a.profile == null || a.profile.getProperties().isEmpty()) {
-            // Not in the tab list (or no skin data): look the name up with Mojang.
             SkullBlockEntity.fetchProfileByName(a.name)
                 .thenAccept(found -> found.ifPresent(p -> a.profile = p));
         }
+        if (amount < MINIMUM) {
+            popups.add(new Popup(a, System.currentTimeMillis()));
+            if (popups.size() > 4) popups.remove(0);
+            sound("pop", 1f);
+            return;
+        }
         long now = System.currentTimeMillis();
-        combo = now - lastPay < 60_000 ? combo + 1 : 1; // payments within a minute chain
+        combo = now - lastPay < 60_000 ? combo + 1 : 1;
         lastPay = now;
         a.combo = combo;
         queue.add(a);
@@ -121,44 +140,47 @@ public class PayHype implements ClientModInitializer {
             current.start = now;
             sound("intro", 1f);
         }
-        long ms = now - current.start;
-        // rising ticks while the number counts up
-        if (ms < SLAM && ms > 600 && ms > 600 + current.ticks * 100L) {
-            current.ticks++;
-            sound("tick", 0.6f + current.ticks * 0.06f);
+        Alert a = current;
+        long ms = now - a.start;
+        if (ms > 600 && ms < SLAM && ms > 600 + a.ticks * 100L) {
+            sound("tick", 0.6f + a.ticks++ * 0.07f);
         }
-        if (ms >= SLAM && !current.slammed) {
-            current.slammed = true;
-            sound("airhorn", Math.min(1.6f, 0.95f + 0.05f * current.combo));
-            sound("explode", 0.7f);
-            sound("beat", 1f);
+        if (ms >= SLAM && !a.slammed) {
+            a.slammed = true;
+            sound("airhorn", Math.min(1.6f, 0.95f + 0.05f * a.combo));
             sound("cheer", 1f);
         }
-        if (current.power >= 2 && ms > 3600 && !current.roared) {
-            current.roared = true;
-            sound("roar", 1f);
+        if (ms < INTRO) return;
+        int scene = (int) ((ms - INTRO) / SCENE);
+        if (scene >= a.scenes()) return;
+        if (scene != a.scene) {
+            a.scene = scene;
+            switch (a.id(scene)) {
+                case 0, 8, 9 -> sound("coins", 1f);
+                case 1 -> sound("rocket", 0.9f);
+                case 2 -> sound("robot", 1f);
+                case 3, 14 -> { sound("fanfare", 1f); sound("jackpot", 1f); }
+                case 4 -> { sound("roar", 1f); sound("beat", 1f); }
+                case 5 -> sound("intro", 0.7f);
+                case 6 -> { sound("fanfare", 0.9f); sound("cheer", 1f); }
+                case 7 -> { sound("ufo", 1f); sound("beat", 1.15f); }
+                case 10 -> { sound("pop", 0.8f); sound("cheer", 1.1f); }
+                case 11, 16 -> sound("jackpot", 1.2f);
+                case 12 -> { sound("explode", 1.3f); sound("intro", 1.3f); }
+                case 13 -> { sound("coins", 0.8f); sound("airhorn", 1f); }
+                case 15 -> { sound("rocket", 0.6f); sound("airhorn", 1.3f); }
+                default -> { sound("ufo", 0.6f); sound("beat", 0.9f); sound("jackpot", 0.8f); }
+            }
         }
-        if (ms > 600 && current.booms == 0) {
-            current.booms = 1;
-            sound("fanfare", 1f);
-            if (current.power >= 2) sound("jackpot", 1f);   // $10M+
+        int id = a.id(scene);
+        long inScene = (ms - INTRO) % SCENE;
+        if (id == 5 && !a.slam2 && inScene > 1700) {
+            a.slam2 = true;
+            sound("explode", 0.6f);
         }
-        if (ms > 900 + current.coinSounds * 2400L && ms < current.length() - 1500) {
-            current.coinSounds++;
-            sound("coins", 0.9f + (float) Math.random() * 0.2f);
-        }
-        if (ms > 1200 + current.robotSounds * 3000L && ms < current.length() - 2000) {
-            current.robotSounds++;
-            sound("robot", 0.95f + (float) Math.random() * 0.1f);
-        }
-        // one launch sound per rocket, then one explosion when it bursts
-        if (current.launched < current.rockets() && ms > 1500 + current.launched * 700L) {
-            current.launched++;
-            sound("rocket", 0.9f + (float) Math.random() * 0.2f);
-        }
-        if (current.exploded < current.rockets() && ms > 2900 + current.exploded * 700L) {
-            current.exploded++;
-            sound("explode", 0.9f + (float) Math.random() * 0.2f);
+        if (id == 1 && !a.burst && inScene > 1700) {
+            a.burst = true;
+            sound("explode", 1f);
         }
     }
 
@@ -167,385 +189,410 @@ public class PayHype implements ClientModInitializer {
             SoundEvent.of(Identifier.of("payhype", id)), pitch, 1f));
     }
 
-    /** Camera shake in degrees; strongest at the start, then fades. */
+    /** Short, soft shake at the title slam and at the rocket burst. */
     public static float shake() {
         Alert a = current;
         if (a == null || a.start == 0) return 0;
-        float t = (System.currentTimeMillis() - a.start) / 2500f;
-        return t >= 1 ? 0 : Math.min(12f, 1.5f + 1.8f * a.power) * (1 - t);
+        long ms = System.currentTimeMillis() - a.start;
+        long meteor = a.startOf(5), rocket = a.startOf(1);
+        if (meteor >= 0 && ms >= meteor + 1700 && ms < meteor + 2500) return 10f * (1 - (ms - meteor - 1700) / 800f);
+        long since = rocket >= 0 && ms >= rocket + 1700 ? ms - rocket - 1700 : ms - SLAM;
+        if (since < 0 || since > 500) return 0;
+        return (1.5f + Math.min(7, a.tier)) * (1 - since / 500f);
     }
 
-    private static int rgb(float hue, int alpha) {
-        return (alpha << 24) | (MathHelper.hsvToRgb((hue % 1 + 1) % 1, 0.9f, 1f) & 0xFFFFFF);
+    // ---------- drawing ----------
+
+    private static int argb(int rgb, float alpha) {
+        return ((int) (MathHelper.clamp(alpha, 0, 1) * 255) << 24) | (rgb & 0xFFFFFF);
+    }
+
+    /** Draws a texture centred on (x, y), rotated, tinted. */
+    private static void img(DrawContext ctx, String name, float x, float y, float w, float h,
+                            float degrees, int color) {
+        if (w < 1 || h < 1 || (color >>> 24) < 4) return;
+        var m = ctx.getMatrices();
+        m.push();
+        m.translate(x, y, 0);
+        m.multiply(RotationAxis.POSITIVE_Z.rotationDegrees(degrees));
+        m.scale(w / 256f, h / 256f, 1);
+        ctx.drawTexture(RenderLayer::getGuiTextured, Identifier.of("payhype", "textures/" + name + ".png"),
+            -128, -128, 0, 0, 256, 256, 256, 256, color);
+        m.pop();
+    }
+
+    /** One letter from the 16 x 8 font sheet. */
+    private static void glyph(DrawContext ctx, char c, float x, float y, float k, int color) {
+        if ((color >>> 24) < 4 || k <= 0) return;
+        var m = ctx.getMatrices();
+        m.push();
+        m.translate(x, y, 0);
+        m.scale(k, k, 1);
+        ctx.drawTexture(RenderLayer::getGuiTextured, Identifier.of("payhype", "textures/font.png"),
+            -64, -64, (c % 16) * 128, (c / 16) * 128, 128, 128, 2048, 1024, color);
+        m.pop();
+    }
+
+    private static void word(DrawContext ctx, String s, float x, float y, float size, int color, float maxWidth) {
+        float total = 0;
+        for (char c : s.toCharArray()) total += c < 128 ? ADVANCE[c] : 30;
+        float k = Math.min(size / 82f, maxWidth / Math.max(1, total));
+        float cur = x - total * k / 2;
+        for (char c : s.toCharArray()) {
+            int adv = c < 128 ? ADVANCE[c] : 30;
+            if (c != ' ' && c < 128) {
+                glyph(ctx, c, cur + adv * k / 2, y, k, color);
+            }
+            cur += adv * k;
+        }
+    }
+
+    /** 0 to 1 with a little overshoot, for things that pop in. */
+    private static float pop(float k) {
+        k = MathHelper.clamp(k, 0, 1) - 1;
+        return 1 + k * k * (2.7f * k + 1.7f);
     }
 
     private void render(DrawContext ctx) {
+        popups(ctx);
         Alert a = current;
-        if (a == null) return;
+        if (a == null || a.start == 0) return;
         MinecraftClient mc = MinecraftClient.getInstance();
         long ms = System.currentTimeMillis() - a.start;
-        float t = ms / 1000f, p = a.power;
-        int w = ctx.getScaledWindowWidth(), h = ctx.getScaledWindowHeight();
-        float hue = p < 1 ? 0.33f : p < 2 ? 0.13f : p < 3 ? 0.83f : t * (0.3f + p / 10);
-        var m = ctx.getMatrices();
+        float t = ms / 1000f;
+        float unit = ctx.getScaledWindowHeight() / 360f;       // layout is 360 units high
+        float w = ctx.getScaledWindowWidth() / unit;
+        float fade = MathHelper.clamp((a.length() - ms) / 500f, 0, 1);
+        int white = argb(0xFFFFFF, fade);
+        int accent = new int[]{0x46F07A, 0x7CF03C, 0xC8F028, 0xFFC928, 0xFF9B28, 0xFF6A6A, 0xFF4FD8, 0xD05BFF,
+            0x9B6BFF, 0x38D9FF, 0x3CF0C8, 0xFF5A36, 0xFFD0F0, 0xFF3355, 0xFF8A14, 0xFFE45C, 0x9B6BFF, 0x66E0FF}[a.tier];
 
+        var m = ctx.getMatrices();
         m.push();
         m.translate(0, 0, 500);
+        m.scale(unit, unit, 1);
 
-        // Opening flash and pulsing border
-        if (ms < 400) ctx.fill(0, 0, w, h, rgb(hue, (int) (140 * (1 - ms / 400f))));
-        int edge = (int) (4 + 4 * p + 3 * Math.sin(t * 12));
-        int c = rgb(hue, 150);
-        ctx.fill(0, 0, w, edge, c);
-        ctx.fill(0, h - edge, w, h, c);
-        ctx.fill(0, edge, edge, h - edge, c);
-        ctx.fill(w - edge, edge, w, h - edge, c);
+        ctx.fill(0, 0, (int) w + 1, 361, argb(0x080412, 0.45f * fade * Math.min(1, t * 3)));
 
-        // Money confetti (capped so your FPS survives)
-        Random r = new Random(a.start);
-        int count = (int) Math.min(900, 80 + 120 * p);
-        for (int i = 0; i < count; i++) {
-            float x = r.nextFloat() * w, speed = 40 + r.nextFloat() * (100 + 40 * p);
-            float y = (r.nextFloat() * h + speed * t) % h;
-            int size = 2 + r.nextInt(3 + (int) Math.min(5, p));
-            int col = p >= 2 ? rgb(r.nextFloat() + t, 255) : rgb(hue + r.nextFloat() * 0.1f, 255);
-            ctx.fill((int) x, (int) y, (int) x + size, (int) y + size, col);
-        }
+        // the card starts in the middle and moves up to make room for the scenes
+        float up = MathHelper.clamp((ms - INTRO + 400) / 500f, 0, 1);
+        up = up * up * (3 - 2 * up);
+        float cx = w / 2, cy = MathHelper.lerp(up, 150f, 82f);
+        float appear = pop(t * 3);
 
-        fx(ctx, a, ms, w, h);
+        img(ctx, "rays", cx, cy, 330, 330, t * 25, argb(accent, 0.55f * fade));
+        img(ctx, "glow", cx, cy, 240, 240, 0, argb(accent, 0.8f * fade));
 
-        // Spinning rays behind the head
-        float cx = w / 2f + (float) (Math.random() - 0.5) * shake() * 3;
-        float cy = h * 0.4f + (float) (Math.random() - 0.5) * shake() * 3;
-        int rays = (int) Math.min(48, 10 + 6 * p);
-        for (int i = 0; i < rays; i++) {
-            m.push();
-            m.translate(cx, cy, 0);
-            m.multiply(RotationAxis.POSITIVE_Z.rotationDegrees(i * 360f / rays + t * (40 + 20 * p)));
-            ctx.fill(0, -3, w, 3, rgb(hue + (p >= 3 ? (float) i / rays : 0), 70));
-            m.pop();
-        }
-
-        // Head: slams in, then pulses
-        float pop = ms < 300 ? 3 - 2 * ms / 300f : 1 + 0.08f * (float) Math.sin(t * 10);
-        int head = (int) Math.min(h * 0.4f, 48 + 14 * p);
-        SkinTextures skin = a.profile != null
-            ? mc.getSkinProvider().getSkinTextures(a.profile)
+        float head = 76 * appear;
+        SkinTextures skin = a.profile != null ? mc.getSkinProvider().getSkinTextures(a.profile)
             : DefaultSkinHelper.getSkinTextures(new GameProfile(new java.util.UUID(0, 0), a.name));
-        m.push();
-        m.translate(cx, cy, 0);
-        m.scale(pop, pop, 1);
-        if (p >= 2) m.multiply(RotationAxis.POSITIVE_Z.rotationDegrees((float) Math.sin(t * 6) * Math.min(25, 5 * p)));
-        ctx.fill(-head / 2 - 4, -head / 2 - 4, head / 2 + 4, head / 2 + 4, rgb(hue, 255));
-        PlayerSkinDrawer.draw(ctx, skin, -head / 2, -head / 2, head);
-        m.pop();
-
-        text(ctx, a.name + " PAID YOU", cx, cy + head / 2f + 16, 2f, 0xFFFFFFFF, w);
-        text(ctx, "$" + pretty(a.amount * (1 - Math.pow(1 - Math.min(1, Math.max(0, (ms - 600) / (double) (SLAM - 600))), 3))), cx, cy + head / 2f + 44,
-             (3f + 0.7f * p) * pop, rgb(hue, 255), w);
-        rockets(ctx, a, ms, w, h);
-        if (ms >= SLAM) {
-            float since = (ms - SLAM) / 1000f;
-            if (since < 0.35f) ctx.fill(0, 0, w, h, ((int) (170 * (1 - since / 0.35f)) << 24) | 0xFFFFFF);
-            String title = p >= 4 ? "GODLY PAY" : p >= 3 ? "LEGENDARY PAY" : p >= 2 ? "INSANE PAY"
-                         : p >= 1 ? "MEGA PAY" : "BIG PAY";
-            float slam = 1 + Math.max(0, 0.3f - since) * 8;
-            text(ctx, "§l" + title, cx, h * 0.09f + 8, 4f * slam, rgb(t * 0.8f, 255), w);
-        }
-        if (a.combo > 1) {
-            text(ctx, "§lCOMBO x" + a.combo, w * 0.84f, h * 0.24f,
-                 2.2f + 0.3f * (float) Math.sin(t * 9), rgb(0.08f, 255), w / 3);
-        }
-        m.pop();
-    }
-
-    // Pixel art: O outline, G gold, L shine, S shade, R red, W white, B blue, F fire, Y flame
-    private static final String[] HAND = {
-        "...OO.OO.OO.....", "..OLGOLGOLGO....", "..OLGOLGOLGOOO..", "..OLGOLGOLGOLGO.",
-        "..OLGOLGOLGOLGO.", "..OLGGGGGGGGLGO.", "OOOLGGGGGGGGGGO.", "OLGOLGGGGGGGGGO.",
-        "OLGGLGGGGGGGGSO.", ".OGGGGGGGGGGGSO.", "..OGGGGGGGGGSO..", "...OGGGGGGGSO...",
-        "....OSSSSSSO....", "....OLGGGGSO....", "....OLGGGGSO....", "....OOOOOOOO...."};
-    private static final String[] ROCKET = {
-        "....OO....", "...ORRO...", "..ORRRRO..", "..OWWWWO..", "..OWBBWO..", "..OWBBWO..",
-        "..OWWWWO..", ".OROWWORO.", "ORROWWORRO", "ORRORRORRO", "OOO.OO.OOO",
-        "...FYYF...", "...FYYF...", "....FF...."};
-    private static final String[] DROP = {
-        "...O...", "..OLO..", "..OGO..", ".OLGGO.", "OLGGGSO", "OLGGGSO", ".OSSSO.", "..OOO.."};
-
-    private static int pixel(char c) {
-        return switch (c) {
-            case 'O' -> 0xFF4A2A00; case 'G' -> 0xFFFFC61A; case 'L' -> 0xFFFFF29A;
-            case 'S' -> 0xFFC98200; case 'R' -> 0xFFE8323C; case 'W' -> 0xFFF4F4F4;
-            case 'B' -> 0xFF39B7FF; case 'F' -> 0xFFFF6A00; case 'Y' -> 0xFFFFE433;
-            default -> 0;
-        };
-    }
-
-    private static void art(DrawContext ctx, String[] rows, float x, float y, float size,
-                            float angle, boolean mirror) {
-        var m = ctx.getMatrices();
-        m.push();
-        m.translate(x, y, 0);
-        m.multiply(RotationAxis.POSITIVE_Z.rotationDegrees(angle));
-        m.scale(size, size, 1);
-        m.translate(-rows[0].length() / 2f, -rows.length / 2f, 0);
-        for (int r = 0; r < rows.length; r++)
-            for (int c = 0; c < rows[r].length(); c++) {
-                int col = pixel(rows[r].charAt(mirror ? rows[r].length() - 1 - c : c));
-                if (col != 0) ctx.fill(c, r, c + 1, r + 1, col);
-            }
-        m.pop();
-    }
-
-    private static void coin(DrawContext ctx, float x, float y, int rad, float spin) {
-        int half = Math.max(1, (int) (rad * Math.abs(Math.cos(spin)))); // looks like it flips
-        int ix = (int) x, iy = (int) y;
-        ctx.fill(ix - half, iy - rad + 2, ix + half, iy + rad - 2, 0xFFC98200);
-        ctx.fill(ix - half + 1, iy - rad, ix + half - 1, iy + rad, 0xFFC98200);
-        ctx.fill(ix - half + 1, iy - rad + 2, ix + half - 1, iy + rad - 2, 0xFFFFD633);
-        ctx.fill(ix - 1, iy - rad / 2, ix + 1, iy + rad / 2, 0xFFFFF29A);
-    }
-
-    private void fx(DrawContext ctx, Alert a, long ms, int w, int h) {
-        float t = ms / 1000f, p = a.power;
-        Random r = new Random(a.start + 1);
-
-        // Lightning ($1M+), slow enough not to strobe
-        if (p >= 1 && ms % 900 < 140) {
-            Random l = new Random(a.start + ms / 900);
-            float x = l.nextFloat() * w;
-            for (int y = 0; y < h * 0.75f; y += 14) {
-                float nx = x + l.nextInt(31) - 15;
-                ctx.fill((int) Math.min(x, nx), y, (int) Math.max(x, nx) + 3, y + 3, 0xFFFFFFAA);
-                ctx.fill((int) nx, y, (int) nx + 3, y + 14, 0xFFFFFFAA);
-                x = nx;
-            }
-        }
-
-        // Gold shockwave rings
-        for (int i = 0; i < 3; i++) {
-            float k = (t * 0.8f + i / 3f) % 1;
-            for (int j = 0; j < 72; j++) {
-                double ang = j * Math.PI / 36;
-                int x = (int) (w / 2f + Math.cos(ang) * k * w * 0.6);
-                int y = (int) (h * 0.4f + Math.sin(ang) * k * w * 0.6);
-                ctx.fill(x - 2, y - 2, x + 2, y + 2, ((int) (220 * (1 - k)) << 24) | 0xFFD633);
-            }
-        }
-
-        // Falling gold drops
-        int drops = (int) Math.min(45, 10 + 7 * p);
-        for (int i = 0; i < drops; i++) {
-            float x = r.nextFloat() * w, v = 90 + r.nextFloat() * 120;
-            float y = (r.nextFloat() * h + v * t) % (h + 30) - 15;
-            art(ctx, DROP, x, y, 1.5f + r.nextFloat() * 1.5f, 0, false);
-        }
-
-        // Coin fountains from both bottom corners
-        int coins = (int) Math.min(140, 40 + 20 * p);
-        for (int i = 0; i < coins; i++) {
-            float life = (t + r.nextFloat() * 2) % 2;
-            float vx = (0.1f + r.nextFloat() * 0.4f) * w, vy = (1.0f + r.nextFloat() * 0.8f) * h;
-            float x = i % 2 == 0 ? vx * life : w - vx * life;
-            float y = h - vy * life + 0.8f * h * life * life;
-            coin(ctx, x, y, 4 + r.nextInt(4), t * 8 + i);
-        }
-
-        // Sweeping club lights after the slam
-        if (ms >= SLAM) {
-            for (int i = 0; i < 6; i++) {
-                var mat = ctx.getMatrices();
-                mat.push();
-                mat.translate(w * (i + 0.5f) / 6, -5, 0);
-                mat.multiply(RotationAxis.POSITIVE_Z.rotationDegrees(90 + 35 * (float) Math.sin(t * 2 + i)));
-                ctx.fill(0, -9, h, 9, rgb(i / 6f + t * 0.3f, 45));
-                ctx.fill(0, -3, h, 3, rgb(i / 6f + t * 0.3f, 60));
-                mat.pop();
-            }
-        }
-        chest(ctx, w / 2, h - 8, ms, t, h);
-        if (p >= 2 && ms > 3600) dragon(ctx, (ms - 3600) / 1000f, w, h);
-
-        // Robots march in, dance and fire lasers
-        float march = Math.min(1, ms / 1400f);
-        float unit = h / 190f;
-        float floor = h - 6;
-        float bob = (float) Math.abs(Math.sin(t * 6)) * 5;
-        robot(ctx, MathHelper.lerp(march, -60f, w * 0.29f), floor - bob, unit, t, 0xFF3FA9F5);
-        robot(ctx, MathHelper.lerp(march, w + 60f, w * 0.71f), floor - bob, unit, t + 0.5f, 0xFFE8475A);
-        if (p >= 1) { // $1M+: jetpack robots fly across
-            float fly = (t * 0.22f) % 1;
-            robot(ctx, fly * (w + 120) - 60, h * 0.22f + (float) Math.sin(t * 4) * 12, unit * 0.65f, t, 0xFF9B5CFF);
-            if (p >= 2) robot(ctx, w + 60 - fly * (w + 120), h * 0.58f + (float) Math.cos(t * 4) * 12, unit * 0.65f, t, 0xFF35D07F);
-        }
-
-        // Giant golden hands rise up and wave
-        float rise = Math.min(1, ms / 700f);
-        float size = h / 42f * (1 + Math.min(0.6f, p * 0.12f));
-        float wave = (float) Math.sin(t * 7) * 14;
-        float y = h + size * 8 - rise * size * 15 + (float) Math.sin(t * 5) * 6;
-        art(ctx, HAND, w * 0.13f, y, size, wave, false);
-        art(ctx, HAND, w * 0.87f, y, size, -wave, true);
-    }
-
-    /** A box with cut corners, dark outline, highlight and shadow. */
-    private static void box(DrawContext ctx, int x, int y, int bw, int bh, int color) {
-        ctx.fill(x + 1, y - 1, x + bw - 1, y + bh + 1, 0xFF10131A);
-        ctx.fill(x - 1, y + 1, x + bw + 1, y + bh - 1, 0xFF10131A);
-        ctx.fill(x, y, x + bw, y + bh, color);
-        ctx.fill(x + 1, y + 1, x + bw - 1, y + 3, 0x70FFFFFF);
-        ctx.fill(x + 1, y + bh - 3, x + bw - 1, y + bh, 0x50000000);
-        ctx.fill(x + bw - 3, y + 1, x + bw, y + bh - 1, 0x30000000);
-    }
-
-    /** Draws a robot standing with its feet at (x, y). */
-    private static void robot(DrawContext ctx, float x, float y, float size, float t, int color) {
-        var m = ctx.getMatrices();
-        int steel = 0xFFB9C3D0, dark = 0xFF5B6575;
-        float swing = (float) Math.sin(t * 6);
-        m.push();
-        m.translate(x, y, 0);
-        m.scale(size, size, 1);
-        for (int side = -1; side <= 1; side += 2) {
-            int lift = (int) Math.max(0, side * swing * 4);
-            box(ctx, side * 8 - 4, -16 - lift, 8, 12, dark);
-            box(ctx, side * 8 - 6, -5 - lift, 12, 5, color);
-            // waving arms
+        if (head >= 2 && ms < a.length() - 100) {
             m.push();
-            m.translate(side * 18, -40, 0);
-            m.multiply(RotationAxis.POSITIVE_Z.rotationDegrees(side * (-110 + 45 * (float) Math.sin(t * 8 + side))));
-            box(ctx, -3, 0, 7, 16, steel);
-            box(ctx, -5, 15, 11, 8, color);
+            m.translate(cx, cy + (float) Math.sin(t * 3) * 3, 0);
+            int b = (int) head / 2;
+            ctx.fill(-b - 4, -b - 4, b + 4, b + 4, argb(accent, fade));
+            ctx.fill(-b - 1, -b - 1, b + 1, b + 1, argb(0x140A20, fade));
+            PlayerSkinDrawer.draw(ctx, skin, -b, -b, b * 2);
             m.pop();
         }
-        box(ctx, -17, -44, 34, 29, color);                 // body
-        box(ctx, -11, -38, 22, 17, 0xFF1C2230);            // chest screen
-        var font = MinecraftClient.getInstance().textRenderer;
-        ctx.drawCenteredTextWithShadow(font, "$", 0, -34, 0xFFFFD633);
-        box(ctx, -4, -49, 8, 5, dark);                     // neck
-        box(ctx, -20, -72, 40, 23, steel);                 // head
-        box(ctx, -23, -66, 4, 10, color);
-        box(ctx, 19, -66, 4, 10, color);
-        box(ctx, -15, -67, 30, 11, 0xFF10131A);            // visor
-        int eye = rgb(t * 0.7f, 255);
-        ctx.fill(-11, -65, -4, -58, eye);
-        ctx.fill(4, -65, 11, -58, eye);
-        ctx.fill(-9, -64, -7, -62, 0xFFFFFFFF);
-        ctx.fill(6, -64, 8, -62, 0xFFFFFFFF);
-        for (int i = -8; i < 8; i += 4) ctx.fill(i, -54, i + 2, -51, dark); // mouth
-        box(ctx, -1, -80, 3, 8, dark);                     // antenna
-        box(ctx, -3, -86, 7, 7, eye);
-        // eye lasers, in short bursts
-        if (t % 1.5f < 0.5f) {
-            for (int side = -1; side <= 1; side += 2) {
-                m.push();
-                m.translate(side * 7, -62, 0);
-                m.multiply(RotationAxis.POSITIVE_Z.rotationDegrees(-90 + side * (25 + 20 * swing)));
-                ctx.fill(0, -3, 260, 3, 0x60FF2040);
-                ctx.fill(0, -1, 260, 1, 0xFFFFD0D0);
-                m.pop();
-            }
+
+        word(ctx, a.name, cx, cy + 58, 25 * appear, white, w * 0.8f);
+        float count = MathHelper.clamp((ms - 600) / (float) (SLAM - 600), 0, 1);
+        double shown = a.amount * (1 - Math.pow(1 - count, 3));
+        float bump = ms > SLAM ? 1 + Math.max(0, 0.35f - (ms - SLAM) / 1000f) : 1;
+        word(ctx, "$" + String.format(java.util.Locale.US, "%,.0f", shown), cx, cy + 92,
+             (38 + Math.min(20, 2 * a.tier)) * bump * appear, argb(0xFFD633, fade), w * 0.9f);
+
+        if (ms >= SLAM) {
+            float k = (ms - SLAM) / 350f;
+            String title = new String[]{"BIG PAY!", "NICE PAY!", "HUGE PAY!", "MEGA PAY!", "SUPER PAY!",
+                "ULTRA PAY!", "INSANE PAY!", "CRAZY PAY!", "EPIC PAY!", "LEGENDARY!", "MYTHIC PAY!",
+                "IMMORTAL PAY!", "DIVINE PAY!", "GODLY PAY!", "TITAN PAY!", "KING PAY!", "GALACTIC PAY!",
+                "UNIVERSE PAY!"}[a.tier];
+            word(ctx, title, cx, cy - 62, (30 + Math.min(20, 2 * a.tier)) * (1 + 2 * Math.max(0, 1 - k)),
+                 argb(accent, fade * Math.min(1, k * 2)), w * 0.9f);
+            float ring = (ms - SLAM) / 700f;
+            if (ring < 1) img(ctx, "ring", cx, cy, 80 + 600 * ring, 80 + 600 * ring, 0, argb(accent, 1 - ring));
+        }
+        if (a.combo > 1) word(ctx, "COMBO x" + a.combo, w - 90, 40, 22, argb(0xFF8A2A, fade), 160);
+
+        if (ms >= INTRO) {
+            int scene = (int) ((ms - INTRO) / SCENE);
+            float s = ((ms - INTRO) % SCENE) / (float) SCENE;   // 0..1 inside the scene
+            if (scene < a.scenes()) scene(ctx, a, scene, s, t, w, white);
         }
         m.pop();
     }
 
-    /** Treasure chest that bursts open with gems when the count-up ends. */
-    private static void chest(DrawContext ctx, int x, int floor, long ms, float t, int h) {
-        boolean open = ms >= SLAM;
-        int jitter = open ? 0 : (int) (Math.sin(t * 50) * 3 * ms / SLAM); // rattles harder and harder
-        x += jitter;
-        if (open) {
-            Random r = new Random(99);
-            for (int i = 0; i < 40; i++) {
-                float life = ((ms - SLAM) / 1000f + r.nextFloat()) % 1.2f;
-                int gx = (int) (x + (r.nextFloat() - 0.5f) * 260 * life);
-                int gy = (int) (floor - 30 - (h * 0.6f * life - h * 0.35f * life * life));
-                int col = rgb(r.nextFloat(), 255);
-                ctx.fill(gx - 2, gy - 5, gx + 2, gy + 5, col);
-                ctx.fill(gx - 4, gy - 2, gx + 4, gy + 2, col);
-                ctx.fill(gx - 2, gy - 3, gx, gy - 1, 0xFFFFFFFF);
-            }
-        }
-        box(ctx, x - 28, floor - 24, 56, 24, 0xFF8A4B1F);
-        box(ctx, x - 28, floor - (open ? 52 : 38), 56, 13, 0xFFA55E29);
-        if (open) ctx.fill(x - 26, floor - 29, x + 26, floor - 24, 0xFFFFE433);
-        ctx.fill(x - 20, floor - 24, x - 15, floor, 0xFFFFC61A);
-        ctx.fill(x + 15, floor - 24, x + 20, floor, 0xFFFFC61A);
-        box(ctx, x - 5, floor - 26, 10, 11, 0xFFFFD633);
-    }
-
-    /** A golden dragon that snakes across the screen. */
-    private static void dragon(DrawContext ctx, float age, int w, int h) {
-        float headX = (age * w * 0.28f) % (w + 500) - 40;
-        for (int i = 22; i >= 0; i--) {
-            int x = (int) (headX - i * 13);
-            int y = (int) (h * 0.27f + Math.sin(age * 4 - i * 0.45f) * 28);
-            int s = i == 0 ? 15 : Math.max(4, 12 - i / 3);
-            if (i == 4) { // flapping wings
-                int flap = (int) (Math.sin(age * 9) * 34);
-                for (int k = 0; k < 12; k++) {
-                    int wy = y - flap * k / 12;
-                    ctx.fill(x - k * 5 - 6, wy - 12 + k, x - k * 5, wy + 6, 0xE0FF7A1A);
-                }
-            }
-            box(ctx, x - s, y - s, s * 2, s * 2, i % 2 == 0 ? 0xFFFFC61A : 0xFFE09400);
-            if (i == 0) {
-                box(ctx, x + 10, y - 3, 16, 12, 0xFFFFC61A);
-                ctx.fill(x + 3, y - 8, x + 9, y - 3, 0xFFFF2020);
-                ctx.fill(x - 10, y - 26, x - 5, y - 15, 0xFFFFF29A);
-                ctx.fill(x + 1, y - 24, x + 6, y - 15, 0xFFFFF29A);
-                for (int f = 0; f < 14; f++) { // fire breath
-                    int fx = x + 28 + f * 7;
-                    int spread = 2 + f;
-                    ctx.fill(fx, y + 3 - spread + (int) (Math.sin(age * 30 + f) * 4), fx + 8,
-                             y + 3 + spread, f < 6 ? 0xD0FFE433 : 0x90FF5A00);
-                }
-            }
+    /** Small cards in the top right corner for 10k to 100k. */
+    private static void popups(DrawContext ctx) {
+        long now = System.currentTimeMillis();
+        popups.removeIf(p -> now - p.start() > 3500);
+        var mc = MinecraftClient.getInstance();
+        int y = 8;
+        for (Popup p : popups) {
+            Alert a = p.alert();
+            long ms = now - p.start();
+            float in = Math.min(1, Math.min(ms, 3500 - ms) / 250f);
+            String line = "$" + String.format(java.util.Locale.US, "%,.0f", a.amount);
+            int width = 40 + Math.max(mc.textRenderer.getWidth(a.name), mc.textRenderer.getWidth(line));
+            int x = ctx.getScaledWindowWidth() - (int) ((width + 8) * in);
+            var m = ctx.getMatrices();
+            m.push();
+            m.translate(0, 0, 600);
+            ctx.fill(x, y, x + width, y + 28, 0xE0140A20);
+            ctx.fill(x, y, x + 2, y + 28, 0xFFFFD633);
+            SkinTextures skin = a.profile != null ? mc.getSkinProvider().getSkinTextures(a.profile)
+                : DefaultSkinHelper.getSkinTextures(new GameProfile(new java.util.UUID(0, 0), a.name));
+            PlayerSkinDrawer.draw(ctx, skin, x + 7, y + 4, 20);
+            ctx.drawTextWithShadow(mc.textRenderer, a.name, x + 33, y + 5, 0xFFFFFFFF);
+            ctx.drawTextWithShadow(mc.textRenderer, line, x + 33, y + 16, 0xFFFFD633);
+            m.pop();
+            y += 32;
         }
     }
 
-    private void rockets(DrawContext ctx, Alert a, long ms, int w, int h) {
-        for (int i = 0; i < a.rockets(); i++) {
-            float age = (ms - 1500 - i * 700L) / 1000f;
-            if (age < 0) continue;
-            Random r = new Random(a.start + 31L * i);
-            float from = r.nextFloat() * w;
-            float to = w * (0.15f + 0.7f * r.nextFloat()), top = h * (0.1f + 0.25f * r.nextFloat());
-            if (age < 1.4f) {
-                float k = age / 1.4f;
-                for (int j = 14; j >= 1; j--) { // smoke and fire trail
-                    float q = Math.max(0, k - j * 0.025f);
-                    int sx = (int) MathHelper.lerp(q, from, to), sy = (int) MathHelper.lerp(q, h + 30f, top);
-                    int s = 2 + j / 3;
-                    ctx.fill(sx - s, sy + 14, sx + s, sy + 14 + s * 2, j < 6 ? 0xC0FF8C00 : 0x70BBBBBB);
+    /** One thing at a time. */
+    private static void scene(DrawContext ctx, Alert a, int scene, float s, float t, float w, int white) {
+        float cx = w / 2;
+        float out = MathHelper.clamp((1 - s) * 8, 0, 1);      // everything leaves cleanly
+        int solid = argb(0xFFFFFF, out);
+        Random r = new Random(a.start + scene);
+        switch (a.id(scene)) {
+            case 0 -> { // golden coin rain
+                for (int i = 0; i < 34; i++) {
+                    float x = r.nextFloat() * w, delay = r.nextFloat() * 0.45f, size = 20 + r.nextFloat() * 24;
+                    float k = (s - delay) * 2.2f;
+                    if (k < 0 || k > 1.2f) continue;
+                    float flip = Math.max(0.15f, Math.abs((float) Math.cos(t * 6 + i)));
+                    img(ctx, "coin", x, -30 + k * k * 380, size * flip, size, 0, solid);
                 }
-                float angle = (float) Math.toDegrees(Math.atan2(to - from, h + 30 - top));
-                art(ctx, ROCKET, MathHelper.lerp(k, from, to), MathHelper.lerp(k, h + 30f, top), 3, angle, false);
-            } else if (age < 2.8f) {
-                float k = age - 1.4f;
-                float hue = r.nextFloat();
-                for (int j = 0; j < 70; j++) {
-                    double ang = r.nextDouble() * Math.PI * 2;
-                    float d = (40 + r.nextFloat() * 110) * (1 - (float) Math.exp(-3 * k));
-                    int x = (int) (to + Math.cos(ang) * d), y = (int) (top + Math.sin(ang) * d + 40 * k * k);
-                    ctx.fill(x, y, x + 3, y + 3, rgb(j % 3 == 0 ? 0.13f : hue, (int) (255 * (1 - k / 1.4f))));
+            }
+            case 1 -> { // one big rocket, then fireworks
+                float fly = MathHelper.clamp(s / 0.45f, 0, 1);
+                float tx = w * 0.78f, ty = 120;
+                if (fly < 1) {
+                    float x = MathHelper.lerp(fly, w * 0.1f, tx), y = MathHelper.lerp(fly * fly, 430f, ty);
+                    float angle = (float) Math.toDegrees(Math.atan2(tx - w * 0.1f, (430 - ty) * Math.max(0.3f, 2 * fly)));
+                    var m = ctx.getMatrices();
+                    m.push();
+                    m.translate(x, y, 0);
+                    m.multiply(RotationAxis.POSITIVE_Z.rotationDegrees(angle));
+                    img(ctx, "flame", 0, 80, 44, 100 + 14 * (float) Math.sin(t * 40), 0, white);
+                    img(ctx, "rocket", 0, 0, 90, 135, 0, white);
+                    m.pop();
+                } else {
+                    float k = (s - 0.45f) / 0.55f, spread = 1 - (float) Math.pow(1 - k, 3);
+                    img(ctx, "glow", tx, ty, 340, 340, 0, argb(0xFFC050, 1 - k));
+                    int[] colors = {0xFFE14A, 0xFF4FD8, 0x38D9FF};
+                    for (int i = 0; i < 48; i++) {
+                        float ang = i * 0.393f + i / 16 * 0.13f, d = (60 + 45 * (i / 16)) * spread;
+                        img(ctx, "spark", tx + (float) Math.cos(ang) * d, ty + (float) Math.sin(ang) * d + 60 * k * k,
+                            26 * (1 - k) + 6, 26 * (1 - k) + 6, t * 90, argb(colors[i / 16], 1 - k));
+                    }
+                }
+            }
+            case 2 -> { // one robot walks in, waves and fires its lasers
+                float in = MathHelper.clamp(s / 0.25f, 0, 1);
+                float x = MathHelper.lerp(1 - (1 - in) * (1 - in), -100f, w * 0.2f);
+                float y = 272 - Math.abs((float) Math.sin(t * 6)) * 8;
+                float tilt = (float) Math.sin(t * 6) * 4;
+                img(ctx, "arm", x - 62, y + 12, 42, 84, 35, solid);
+                float wave = -145 + (float) Math.sin(t * 9) * 25;
+                double rad = Math.toRadians(wave);
+                img(ctx, "arm", x + 56 - (float) Math.sin(rad) * 30, y + (float) Math.cos(rad) * 30, 42, 84, wave, solid);
+                img(ctx, "robot", x, y, 150, 175, tilt, solid);
+                if (s > 0.4f && s < 0.85f) {
+                    float len = w - x;
+                    for (int eye = -1; eye <= 1; eye += 2) {
+                        var m = ctx.getMatrices();
+                        m.push();
+                        m.translate(x + eye * 16, y - 38, 0);
+                        m.multiply(RotationAxis.POSITIVE_Z.rotationDegrees(12 + 9 * (float) Math.sin(t * 5)));
+                        ctx.fill(0, -4, (int) len, 4, argb(0x20FFE0, 0.35f * out));
+                        ctx.fill(0, -1, (int) len, 1, argb(0xE0FFFF, out));
+                        m.pop();
+                    }
+                }
+            }
+            case 3 -> { // golden hand rises and throws coins
+                float rise = pop(s * 3.5f);
+                float y = 470 - 190 * rise;
+                img(ctx, "glow", cx, y - 30, 380, 380, 0, argb(0xFFC928, 0.8f * out));
+                for (int i = 0; i < 26; i++) {
+                    float k = (t * 0.8f + r.nextFloat()) % 1, vx = (r.nextFloat() - 0.5f) * w * 0.9f;
+                    if (s < 0.25f) continue;
+                    img(ctx, "coin", cx + vx * k, y - 40 - 330 * k + 330 * k * k, 30, 30, k * 360, solid);
+                }
+                img(ctx, "hand_r", cx + w * 0.3f, y, 170, 238, -8 + 8 * (float) Math.sin(t * 5), solid);
+                img(ctx, "hand_l", cx - w * 0.3f, y, 170, 238, 8 - 8 * (float) Math.sin(t * 5), solid);
+            }
+            case 4 -> { // the golden dragon
+                float head = MathHelper.lerp(s, -150f, w + 420);
+                float flap = (float) Math.sin(t * 8);
+                for (int i = 16; i >= 1; i--) {
+                    float x = head - 30 - i * 24, y = 282 + (float) Math.sin(t * 4 - i * 0.45f) * 28;
+                    if (i == 4) img(ctx, "wing", x - 40, y - 50 - flap * 20, 190, 158 * (0.35f + 0.65f * flap * flap), 0, white);
+                    float size = 72 - i * 2.8f;
+                    img(ctx, "dragon_body", x, y, size, size, 0, white);
+                }
+                float y = 282 + (float) Math.sin(t * 4) * 28;
+                for (int i = 0; i < 14; i++) { // fire breath
+                    float k = (t * 2.2f + i / 14f) % 1;
+                    img(ctx, "glow", head + 60 + k * 190, y + 12 + (r.nextFloat() - 0.5f) * 60 * k,
+                        26 + 70 * k, 26 + 70 * k, 0, argb(k < 0.4f ? 0xFFE433 : 0xFF5A14, 1 - k));
+                }
+                img(ctx, "dragon_head", head, y, 138, 115, flap * 4, white);
+            }
+            case 5 -> { // 1.5B: a golden meteor crashes down
+                float fall = MathHelper.clamp(s / 0.45f, 0, 1);
+                float x = MathHelper.lerp(fall, -80f, cx), y = MathHelper.lerp(fall * fall, -80f, 280f);
+                if (fall < 1) {
+                    for (int i = 12; i >= 1; i--) {
+                        float q = Math.max(0, fall - i * 0.025f);
+                        img(ctx, "glow", MathHelper.lerp(q, -80f, cx), MathHelper.lerp(q * q, -80f, 280f),
+                            140 - i * 8, 140 - i * 8, 0, argb(i < 5 ? 0xFFC428 : 0xFF4A14, 1 - i / 14f));
+                    }
+                    img(ctx, "meteor", x, y, 130, 130, t * 200, white);
+                } else {
+                    float k = (s - 0.45f) / 0.55f, spread = 1 - (float) Math.pow(1 - k, 3);
+                    img(ctx, "glow", cx, 290, 700 * spread, 420 * spread, 0, argb(0xFFA014, 1 - k));
+                    img(ctx, "ring", cx, 290, w * 1.4f * spread, 200 * spread, 0, argb(0xFFE45C, 1 - k));
+                    for (int i = 0; i < 30; i++) {
+                        float vx = (r.nextFloat() - 0.5f) * w, vy = 150 + r.nextFloat() * 220;
+                        float size = 14 + r.nextFloat() * 26;
+                        img(ctx, "meteor", cx + vx * k, 290 - vy * k + 380 * k * k, size, size, k * 500, solid);
+                    }
+                }
+            }
+            case 6 -> { // 2B: a huge crown lands on the sender's head
+                float land = MathHelper.clamp(s / 0.4f, 0, 1);
+                float y = MathHelper.lerp(pop(land), -120f, 22f);
+                img(ctx, "rays", cx, 82, 700, 700, -t * 20, argb(0xFFE45C, 0.7f * out));
+                img(ctx, "crown", cx, y, 120, 90, (float) Math.sin(t * 3) * 6, solid);
+                for (int i = 0; i < 40; i++) {
+                    float x = r.nextFloat() * w, k = (t * 0.25f + r.nextFloat()) % 1;
+                    int[] colors = {0xFFE45C, 0xFF4FD8, 0x38D9FF, 0x46F07A};
+                    ctx.fill((int) x, (int) (k * 360), (int) x + 5, (int) (k * 360) + 11, argb(colors[i % 4], out));
+                }
+                for (int i = 0; i < 12; i++) {
+                    float size = 20 + 18 * (float) Math.abs(Math.sin(t * 4 + i));
+                    img(ctx, "spark", r.nextFloat() * w, 40 + r.nextFloat() * 280, size, size, 0, solid);
+                }
+            }
+            case 7 -> { // 5B: a UFO beams down money
+                float x = cx + (float) Math.sin(t * 1.6f) * w * 0.28f;
+                float y = MathHelper.lerp(pop(s * 3), -100f, 190f);
+                for (int i = 0; i < 16; i++) { // tractor beam
+                    int half = 20 + i * 6;
+                    ctx.fill((int) x - half, (int) y + 30 + i * 9, (int) x + half, (int) y + 39 + i * 9,
+                             argb(0x7CFFB0, 0.28f * out * (1 - i / 20f)));
+                }
+                for (int i = 0; i < 18; i++) {
+                    float k = (t * 0.7f + i / 18f) % 1;
+                    img(ctx, "coin", x + (r.nextFloat() - 0.5f) * (40 + 160 * k), y + 30 + k * 160,
+                        26, 26, k * 360, solid);
+                }
+                img(ctx, "ufo", x, y, 190, 127, (float) Math.sin(t * 4) * 7, solid);
+            }
+            case 8 -> { // 250k: cash rain
+                for (int i = 0; i < 26; i++) {
+                    float x = r.nextFloat() * w, k = (s - r.nextFloat() * 0.45f) * 1.8f;
+                    if (k < 0) continue;
+                    float swing = (float) Math.sin(t * 4 + i);
+                    img(ctx, "bill", x + swing * 25, -40 + k * 420, 70, 44, swing * 30, solid);
+                }
+            }
+            case 9 -> { // 500k: money bags drop and bounce
+                for (int i = 0; i < 5; i++) {
+                    float k = MathHelper.clamp((s - i * 0.08f) * 3, 0, 1);
+                    float bounce = (float) Math.abs(Math.sin(t * 7 + i)) * 14 * k;
+                    img(ctx, "bag", w * (0.12f + 0.19f * i), MathHelper.lerp(k * k, -80f, 305f) - bounce,
+                        90, 101, (float) Math.sin(t * 6 + i) * 8, solid);
+                }
+            }
+            case 10 -> { // 2.5M: balloons float up
+                int[] tints = {0xFFFFFF, 0x80B0FF, 0xFFFF70, 0x90FF90, 0xFF90FF};
+                for (int i = 0; i < 16; i++) {
+                    float x = r.nextFloat() * w, speed = 320 + r.nextFloat() * 280;
+                    img(ctx, "balloon", x + (float) Math.sin(t * 2 + i) * 18, 430 - s * speed, 54, 90,
+                        (float) Math.sin(t * 2 + i) * 8, argb(tints[i % 5], out));
+                }
+            }
+            case 11 -> { // 5M: diamond fountain
+                for (int i = 0; i < 30; i++) {
+                    float k = (t * 0.7f + r.nextFloat()) % 1, vx = (r.nextFloat() - 0.5f) * w * 0.9f;
+                    float size = 24 + r.nextFloat() * 28;
+                    img(ctx, "gem", cx + vx * k, 370 - 560 * k + 540 * k * k, size, size * 0.87f, k * vx, solid);
+                }
+            }
+            case 12 -> { // 25M: giant lightning bolts, one after another
+                for (int i = 0; i < 6; i++) {
+                    float k = (s - i * 0.13f) * 4;
+                    if (k < 0 || k > 1) continue;
+                    float x = w * (i % 2 == 0 ? 0.08f + 0.05f * i : 0.92f - 0.05f * i);
+                    img(ctx, "glow", x, 220, 260, 420, 0, argb(0xFFF080, 1 - k));
+                    img(ctx, "bolt", x, 200, 150, 340, 0, argb(0xFFFFFF, 1 - k * k));
+                }
+            }
+            case 13 -> { // 50M: a treasure chest explodes with loot
+                float y = MathHelper.lerp(pop(s * 3), 450f, 300f);
+                if (s > 0.3f) {
+                    img(ctx, "rays", cx, y - 30, 480, 480, t * 40, argb(0xFFE45C, out));
+                    for (int i = 0; i < 40; i++) {
+                        float k = (t * 0.9f + r.nextFloat()) % 1, vx = (r.nextFloat() - 0.5f) * w * 0.8f;
+                        img(ctx, i % 3 == 0 ? "gem" : "coin", cx + vx * k, y - 30 - 320 * k + 300 * k * k,
+                            28, 28, k * 300, solid);
+                    }
+                }
+                float rattle = s < 0.3f ? (float) Math.sin(t * 50) * 8 : 0;
+                img(ctx, "chest", cx + rattle, y, 180, 112, rattle / 2, solid);
+            }
+            case 14 -> { // 250M: a trophy rises
+                float y = MathHelper.lerp(pop(s * 2.5f), 480f, 272f);
+                img(ctx, "rays", cx, y, 560, 560, -t * 30, argb(0xFFC928, out));
+                img(ctx, "trophy", cx, y, 160 * (0.9f + 0.1f * (float) Math.sin(t * 5)), 176, 0, solid);
+                for (int i = 0; i < 14; i++) {
+                    float size = 36 * (float) Math.abs(Math.sin(t * 4 + i));
+                    img(ctx, "spark", cx + (r.nextFloat() - 0.5f) * 380, 190 + r.nextFloat() * 160, size, size, 0, solid);
+                }
+            }
+            case 15 -> { // 500M: a sports car races past, trailing money
+                float x = MathHelper.lerp(s, -200f, w + 220);
+                for (int i = 0; i < 16; i++) {
+                    float k = (t * 1.5f + i / 16f) % 1;
+                    img(ctx, "bill", x - 80 - k * 280, 295 - (float) Math.sin(k * 3) * 90 * r.nextFloat(),
+                        48, 30, k * 360, argb(0xFFFFFF, out * (1 - k)));
+                }
+                img(ctx, "car", x, 300 + (float) Math.sin(t * 30) * 2, 240, 120, 0, solid);
+            }
+            case 16 -> { // 750M: shooting stars
+                for (int i = 0; i < 18; i++) {
+                    float k = (s - r.nextFloat() * 0.6f) * 2.2f, from = r.nextFloat() * w;
+                    if (k < 0 || k > 1.3f) continue;
+                    float x = from + k * 300, y = -40 + k * 340;
+                    for (int j = 6; j >= 1; j--)
+                        img(ctx, "glow", x - j * 14, y - j * 16, 46 - j * 5, 46 - j * 5, 0, argb(0xFFE45C, out * (1 - j / 8f)));
+                    img(ctx, "star", x, y, 46, 46, t * 240, solid);
+                }
+            }
+            default -> { // 10B: a golden planet with coins in orbit
+                float grow = pop(s * 2);
+                for (int pass = 0; pass < 2; pass++) {
+                    for (int i = 0; i < 24; i++) {
+                        double ang = t * 1.8 + i * Math.PI / 12;
+                        float depth = (float) Math.sin(ang);
+                        if ((depth > 0) != (pass == 1)) continue;
+                        float size = 26 + 10 * depth;
+                        img(ctx, "coin", cx + (float) Math.cos(ang) * 230 * grow, 270 + depth * 60 * grow,
+                            size, size, 0, solid);
+                    }
+                    if (pass == 0) {
+                        img(ctx, "rays", cx, 270, 640, 640, t * 15, argb(0x66E0FF, 0.7f * out));
+                        img(ctx, "planet", cx, 270, 250 * grow, 250 * grow, (float) Math.sin(t) * 8, solid);
+                    }
                 }
             }
         }
-    }
-
-    private static void text(DrawContext ctx, String s, float x, float y, float scale, int color, int screenW) {
-        var font = MinecraftClient.getInstance().textRenderer;
-        scale = Math.min(scale, (screenW - 20f) / font.getWidth(s));
-        var m = ctx.getMatrices();
-        m.push();
-        m.translate(x, y, 0);
-        m.scale(scale, scale, 1);
-        ctx.drawCenteredTextWithShadow(font, s, 0, -4, color);
-        m.pop();
-    }
-
-    private static String pretty(double v) {
-        return String.format(java.util.Locale.US, "%,.0f", v);
     }
 }
