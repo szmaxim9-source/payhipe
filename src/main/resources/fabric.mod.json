@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "payhype",
+  "version": "1.0.0",
+  "name": "PayHype",
+  "description": "Crazy alerts for DonutSMP payments of $100k and up.",
+  "environment": "client",
+  "entrypoints": { "client": ["payhype.PayHype"] },
+  "mixins": ["payhype.mixins.json"],
+  "depends": { "minecraft": "1.21.4", "fabricloader": ">=0.16.0", "fabric-api": "*" }
+}
